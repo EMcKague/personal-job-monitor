@@ -1,0 +1,97 @@
+{
+  "apiVersion": "1",
+  "jobs": [
+    {
+      "id": "ashby-1001",
+      "title": "Senior Software Engineer &amp; Infrastructure",
+      "location": "Salt Lake City, Utah",
+      "secondaryLocations": [
+        {
+          "location": "Remote - United States",
+          "address": {
+            "addressLocality": null,
+            "addressRegion": null,
+            "addressCountry": "USA"
+          }
+        }
+      ],
+      "isListed": true,
+      "isRemote": true,
+      "workplaceType": "Hybrid",
+      "descriptionHtml": "<h2>Minimum Qualifications</h2><ul><li>TypeScript</li></ul><h2>Nice to Haves</h2><ul><li>AWS</li></ul>",
+      "descriptionPlain": "Minimum Qualifications: TypeScript. Nice to Haves: AWS.",
+      "publishedAt": "2026-08-24T21:15:00.000+00:00",
+      "employmentType": "FullTime",
+      "address": {
+        "postalAddress": {
+          "addressLocality": "Salt Lake City",
+          "addressRegion": "Utah",
+          "addressCountry": "USA"
+        }
+      },
+      "jobUrl": "https://jobs.ashbyhq.com/acme/ashby-1001",
+      "applyUrl": "https://jobs.ashbyhq.com/acme/ashby-1001/application",
+      "compensation": {
+        "compensationTierSummary": "$150K-$190K plus equity",
+        "scrapeableCompensationSalarySummary": "$150K-$190K",
+        "summaryComponents": [
+          {
+            "compensationType": "Salary",
+            "interval": "1 YEAR",
+            "currencyCode": "USD",
+            "minValue": 150000,
+            "maxValue": 190000
+          },
+          {
+            "compensationType": "EquityPercentage",
+            "interval": "NONE",
+            "currencyCode": null,
+            "minValue": 0.1,
+            "maxValue": 0.3
+          }
+        ]
+      }
+    },
+    {
+      "title": "Staff Web Developer",
+      "location": "Remote",
+      "secondaryLocations": [],
+      "isListed": true,
+      "isRemote": true,
+      "workplaceType": "Remote",
+      "descriptionHtml": "<p>Build the product platform.</p>",
+      "descriptionPlain": "Build the product platform.",
+      "publishedAt": "2026-08-23T15:00:00Z",
+      "employmentType": "FullTime",
+      "address": {
+        "postalAddress": {
+          "addressLocality": null,
+          "addressRegion": null,
+          "addressCountry": null
+        }
+      },
+      "jobUrl": "https://jobs.ashbyhq.com/acme/architecture-lead-42",
+      "applyUrl": "https://jobs.ashbyhq.com/acme/architecture-lead-42/application",
+      "compensation": {
+        "compensationTierSummary": "$170K-$230K depending on zone",
+        "scrapeableCompensationSalarySummary": "$170K-$230K depending on zone",
+        "summaryComponents": [
+          {
+            "compensationType": "Salary",
+            "interval": "1 YEAR",
+            "currencyCode": "USD",
+            "minValue": 170000,
+            "maxValue": 200000
+          },
+          {
+            "compensationType": "Salary",
+            "interval": "1 YEAR",
+            "currencyCode": "USD",
+            "minValue": 195000,
+            "maxValue": 230000
+          }
+        ]
+      }
+    }
+  ]
+}
