@@ -1,5 +1,5 @@
 {
-  "id": "9414a012-c0da-47bd-92bc-69556615fd6d",
+  "id": "792d260e-5b34-4911-845c-af75dad3ab4f",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -1400,7 +1400,7 @@
           "name": "sources_active_normalized_url_uidx",
           "columns": [
             {
-              "expression": "(lower(regexp_replace(regexp_replace(btrim(\"url\"), '/+$', ''), '^([^:]+://[^/]+).*$', '\\1')) || regexp_replace(regexp_replace(btrim(\"url\"), '/+$', ''), '^[^:]+://[^/]+', ''))",
+              "expression": "(regexp_replace(regexp_replace(lower(regexp_replace(regexp_replace(btrim(\"url\"), '#.*$', ''), '^([^:]+://[^/?#]+).*$', '\\1')), '^https://(.+):443$', 'https://\\1'), '^http://(.+):80$', 'http://\\1') || regexp_replace(split_part(regexp_replace(regexp_replace(btrim(\"url\"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?', 1), '/+$', '') || case when strpos(regexp_replace(regexp_replace(btrim(\"url\"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?') = 0 then '' else substring(regexp_replace(regexp_replace(btrim(\"url\"), '#.*$', ''), '^[^:]+://[^/?#]+', '') from strpos(regexp_replace(regexp_replace(btrim(\"url\"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?')) end)",
               "asc": true,
               "isExpression": true,
               "nulls": "last"

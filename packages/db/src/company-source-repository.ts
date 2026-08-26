@@ -2,6 +2,8 @@ import { and, eq, inArray, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import type { Database } from "./client";
 import {
   companies,
+  normalizeSourceUrl,
+  normalizedSourceUrlIdentity,
   sources,
   type Company,
   type CompanyKind,
@@ -76,14 +78,6 @@ function normalizedCompanyName(name: string): string {
   return name.trim().replace(/\s+/g, " ");
 }
 
-function normalizedSourceUrl(input: string): string {
-  const url = new URL(input.trim());
-  url.hash = "";
-  if (url.pathname !== "/") url.pathname = url.pathname.replace(/\/+$/, "");
-  const normalized = url.toString();
-  return normalized.endsWith("/") ? normalized.slice(0, -1) : normalized;
-}
-
 export async function createCompany(
   db: Database,
   input: { name: string; kind: CompanyKind; notes?: string | null },
@@ -111,7 +105,7 @@ export async function createCompany(
 }
 
 export async function createSource(db: Database, input: CreateSourceInput): Promise<Source> {
-  const url = normalizedSourceUrl(input.url);
+  const url = normalizeSourceUrl(input.url);
   const [created] = await db
     .insert(sources)
     .values({
@@ -138,10 +132,7 @@ export async function createSource(db: Database, input: CreateSourceInput): Prom
     .select()
     .from(sources)
     .where(
-      and(
-        isNull(sources.archivedAt),
-        sql`(lower(regexp_replace(regexp_replace(btrim(${sources.url}), '/+$', ''), '^([^:]+://[^/]+).*$', '\\1')) || regexp_replace(regexp_replace(btrim(${sources.url}), '/+$', ''), '^[^:]+://[^/]+', '')) = ${url}`,
-      ),
+      and(isNull(sources.archivedAt), sql`${normalizedSourceUrlIdentity(sources.url)} = ${url}`),
     )
     .limit(1);
   if (!existing) throw new Error(`source identity conflict could not be reloaded: ${url}`);
@@ -155,7 +146,7 @@ export async function updateSource(
 ): Promise<Source> {
   const values = {
     ...patch,
-    ...(patch.url === undefined ? {} : { url: normalizedSourceUrl(patch.url) }),
+    ...(patch.url === undefined ? {} : { url: normalizeSourceUrl(patch.url) }),
     updatedAt: new Date(),
   };
   const [updated] = await db.update(sources).set(values).where(eq(sources.id, id)).returning();

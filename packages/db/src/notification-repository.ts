@@ -12,11 +12,13 @@ export type EnqueueOutboxInput = {
 
 export type DeliveredOutboxInput = {
   id: string;
+  lockedUntil: Date;
   deliveredAt: Date;
 };
 
 export type FailedOutboxInput = {
   id: string;
+  lockedUntil: Date;
   failedAt: Date;
   nextAttemptAt: Date;
   error: string;
@@ -95,9 +97,15 @@ export async function markOutboxDelivered(
   const [updated] = await db
     .update(notificationOutbox)
     .set({ status: "delivered", lockedUntil: null, lastError: null, updatedAt: input.deliveredAt })
-    .where(eq(notificationOutbox.id, input.id))
+    .where(
+      and(
+        eq(notificationOutbox.id, input.id),
+        eq(notificationOutbox.status, "sending"),
+        eq(notificationOutbox.lockedUntil, input.lockedUntil),
+      ),
+    )
     .returning({ id: notificationOutbox.id });
-  if (!updated) throw new Error(`outbox record not found: ${input.id}`);
+  if (!updated) throw new Error(`outbox claim is not active: ${input.id}`);
 }
 
 export async function markOutboxFailed(db: Database, input: FailedOutboxInput): Promise<void> {
@@ -111,7 +119,13 @@ export async function markOutboxFailed(db: Database, input: FailedOutboxInput): 
       lastError: input.error,
       updatedAt: input.failedAt,
     })
-    .where(eq(notificationOutbox.id, input.id))
+    .where(
+      and(
+        eq(notificationOutbox.id, input.id),
+        eq(notificationOutbox.status, "sending"),
+        eq(notificationOutbox.lockedUntil, input.lockedUntil),
+      ),
+    )
     .returning({ id: notificationOutbox.id });
-  if (!updated) throw new Error(`outbox record not found: ${input.id}`);
+  if (!updated) throw new Error(`outbox claim is not active: ${input.id}`);
 }

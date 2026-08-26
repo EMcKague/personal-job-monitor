@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import {
   boolean,
   check,
@@ -55,6 +55,23 @@ const timestamps = {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 };
 
+export function normalizedSourceUrlIdentity(column: SQLWrapper): SQL {
+  const withoutFragment = sql`regexp_replace(btrim(${column}), '#.*$', '')`;
+  const authority = sql`lower(regexp_replace(${withoutFragment}, '^([^:]+://[^/?#]+).*$', '\\1'))`;
+  const normalizedAuthority = sql`regexp_replace(regexp_replace(${authority}, '^https://(.+):443$', 'https://\\1'), '^http://(.+):80$', 'http://\\1')`;
+  const tail = sql`regexp_replace(${withoutFragment}, '^[^:]+://[^/?#]+', '')`;
+  const path = sql`regexp_replace(split_part(${tail}, '?', 1), '/+$', '')`;
+  const query = sql`case when strpos(${tail}, '?') = 0 then '' else substring(${tail} from strpos(${tail}, '?')) end`;
+  return sql`(${normalizedAuthority} || ${path} || ${query})`;
+}
+
+export function normalizeSourceUrl(input: string): string {
+  const url = new URL(input.trim());
+  url.hash = "";
+  const path = url.pathname.replace(/\/+$/, "");
+  return `${url.protocol}//${url.host}${path}${url.search}`;
+}
+
 export const companies = pgTable(
   "companies",
   {
@@ -108,9 +125,7 @@ export const sources = pgTable(
   },
   (table) => [
     uniqueIndex("sources_active_normalized_url_uidx")
-      .on(
-        sql`(lower(regexp_replace(regexp_replace(btrim(${table.url}), '/+$', ''), '^([^:]+://[^/]+).*$', '\\1')) || regexp_replace(regexp_replace(btrim(${table.url}), '/+$', ''), '^[^:]+://[^/]+', ''))`,
-      )
+      .on(normalizedSourceUrlIdentity(table.url))
       .where(sql`${table.archivedAt} is null`),
     index("sources_lease_eligibility_idx").on(
       table.runtime,

@@ -114,6 +114,46 @@ describe("company and source repository", () => {
     expect(await testDb.select().from(sources)).toHaveLength(2);
   });
 
+  it("enforces default HTTPS port equivalence at the database boundary", async () => {
+    const company = await createCompany(testDb, { name: "Default Port", kind: "standard" });
+    const values = {
+      companyId: company.id,
+      name: "Default Port jobs",
+      detectedAdapterType: "static-html",
+      detectedRuntime: "vercel" as const,
+      adapterType: "static-html",
+      runtime: "vercel" as const,
+    };
+
+    await testDb.insert(sources).values({ ...values, url: "https://example.com:443/jobs" });
+
+    await expect(
+      testDb.insert(sources).values({ ...values, url: "https://example.com/jobs" }),
+    ).rejects.toThrow();
+  });
+
+  it("preserves a trailing slash inside source URL query values", async () => {
+    const company = await createCompany(testDb, { name: "Query Slash", kind: "standard" });
+    const input = {
+      companyId: company.id,
+      name: "Query Slash jobs",
+      adapterType: "static-html",
+      runtime: "vercel" as const,
+    };
+
+    const withSlash = await createSource(testDb, {
+      ...input,
+      url: "https://example.com/jobs?next=/",
+    });
+    const withoutSlash = await createSource(testDb, {
+      ...input,
+      url: "https://example.com/jobs?next=",
+    });
+
+    expect(withSlash.id).not.toBe(withoutSlash.id);
+    expect(withSlash.url).toBe("https://example.com/jobs?next=/");
+  });
+
   it("resolves concurrent source onboarding to one active URL identity", async () => {
     const company = await createCompany(testDb, { name: "Concurrent", kind: "standard" });
     const peer = createPeerDatabase();
@@ -400,6 +440,42 @@ describe("notification outbox", () => {
     }
   });
 
+  it("rejects a stale outcome after an expired claim is reclaimed and delivered", async () => {
+    await enqueueOutbox(testDb, {
+      type: "immediate",
+      idempotencyKey: "stale-claim",
+      payload: {},
+      now: noon,
+    });
+    const [firstClaim] = await claimOutbox(testDb, noon, 1);
+    const [secondClaim] = await claimOutbox(testDb, new Date(noon.getTime() + 300_001), 1);
+    if (!firstClaim?.lockedUntil || !secondClaim?.lockedUntil) {
+      throw new Error("expected fenced outbox claims");
+    }
+
+    await markOutboxDelivered(testDb, {
+      id: secondClaim.id,
+      lockedUntil: secondClaim.lockedUntil,
+      deliveredAt: new Date(noon.getTime() + 300_002),
+    });
+    await expect(
+      markOutboxFailed(testDb, {
+        id: firstClaim.id,
+        lockedUntil: firstClaim.lockedUntil,
+        failedAt: new Date(noon.getTime() + 300_003),
+        nextAttemptAt: new Date(noon.getTime() + 360_000),
+        error: "stale worker",
+        terminal: false,
+      }),
+    ).rejects.toThrow(firstClaim.id);
+
+    const [stored] = await testDb
+      .select()
+      .from(notificationOutbox)
+      .where(eq(notificationOutbox.id, firstClaim.id));
+    expect(stored?.status).toBe("delivered");
+  });
+
   it("marks delivery and failure outcomes and throws for unknown outbox IDs", async () => {
     const delivered = await enqueueOutbox(testDb, {
       type: "digest",
@@ -413,10 +489,21 @@ describe("notification outbox", () => {
       payload: {},
       now: noon,
     });
+    const claims = await claimOutbox(testDb, noon, 10);
+    const deliveredClaim = claims.find((row) => row.id === delivered.id);
+    const failedClaim = claims.find((row) => row.id === failed.id);
+    if (!deliveredClaim?.lockedUntil || !failedClaim?.lockedUntil) {
+      throw new Error("expected fenced outbox claims");
+    }
 
-    await markOutboxDelivered(testDb, { id: delivered.id, deliveredAt: noon });
+    await markOutboxDelivered(testDb, {
+      id: delivered.id,
+      lockedUntil: deliveredClaim.lockedUntil,
+      deliveredAt: noon,
+    });
     await markOutboxFailed(testDb, {
       id: failed.id,
+      lockedUntil: failedClaim.lockedUntil,
       failedAt: noon,
       nextAttemptAt: new Date(noon.getTime() + 60_000),
       error: "temporary",
@@ -431,7 +518,11 @@ describe("notification outbox", () => {
       lastError: "temporary",
     });
     await expect(
-      markOutboxDelivered(testDb, { id: randomUUID(), deliveredAt: noon }),
+      markOutboxDelivered(testDb, {
+        id: randomUUID(),
+        lockedUntil: new Date(noon.getTime() + 300_000),
+        deliveredAt: noon,
+      }),
     ).rejects.toThrow();
   });
 
