@@ -1,14 +1,16 @@
 import { describe, expect, it } from "vitest";
+import * as adapterPackage from "./index";
+import { createSafeFetch } from "./safe-fetch";
 import {
   createPinnedConnectOptions,
-  createSafeFetch,
-  type SafeFetchDependencies,
-} from "./safe-fetch";
+  createSafeFetchForTesting,
+  type SafeFetchTestDependencies,
+} from "./safe-fetch-internal";
 
 const TEN_MIB = 10 * 1024 * 1024;
 
-type RequestHook = NonNullable<SafeFetchDependencies["request"]>;
-type Dispatcher = ReturnType<SafeFetchDependencies["createDispatcher"]>;
+type RequestHook = SafeFetchTestDependencies["request"];
+type Dispatcher = ReturnType<SafeFetchTestDependencies["createDispatcher"]>;
 
 type DispatcherRecord = {
   address: string;
@@ -29,13 +31,13 @@ function fakeDispatcher(record: DispatcherRecord): Dispatcher {
 }
 
 function createHarness(input: {
-  resolve?: SafeFetchDependencies["resolve"];
+  resolve?: SafeFetchTestDependencies["resolve"];
   request: RequestHook;
-  scheduleTimeout?: SafeFetchDependencies["scheduleTimeout"];
-  cancelTimeout?: SafeFetchDependencies["cancelTimeout"];
+  scheduleTimeout?: SafeFetchTestDependencies["scheduleTimeout"];
+  cancelTimeout?: SafeFetchTestDependencies["cancelTimeout"];
 }) {
   const dispatchers: DispatcherRecord[] = [];
-  const deps: SafeFetchDependencies = {
+  const deps: SafeFetchTestDependencies = {
     resolve: input.resolve ?? (async () => ["8.8.8.8"]),
     createDispatcher: (validated) => {
       const record: DispatcherRecord = {
@@ -56,7 +58,20 @@ function createHarness(input: {
   return { deps, dispatchers };
 }
 
-describe("createSafeFetch", () => {
+describe("production safe fetch construction", () => {
+  it("exposes one resolver-only factory without test dispatcher or request seams", () => {
+    const safeFetch = createSafeFetch({ resolve: async () => ["8.8.8.8"] });
+
+    expect(safeFetch).toBeTypeOf("function");
+    expect(adapterPackage).not.toHaveProperty("createSafeFetchForTesting");
+    expect(adapterPackage).not.toHaveProperty("createProductionSafeFetch");
+    expect(adapterPackage).not.toHaveProperty("createPinnedConnectOptions");
+    expect(adapterPackage).not.toHaveProperty("createPinnedDispatcher");
+    expect(adapterPackage).not.toHaveProperty("productionUndiciRequest");
+  });
+});
+
+describe("safe fetch engine", () => {
   it("validates the initial URL before creating a connection", async () => {
     let requested = false;
     const harness = createHarness({
@@ -67,9 +82,9 @@ describe("createSafeFetch", () => {
       },
     });
 
-    await expect(createSafeFetch(harness.deps)("https://jobs.example.com")).rejects.toThrow(
-      "non-public address",
-    );
+    await expect(
+      createSafeFetchForTesting(harness.deps)("https://jobs.example.com"),
+    ).rejects.toThrow("non-public address");
     expect(requested).toBe(false);
     expect(harness.dispatchers).toHaveLength(0);
   });
@@ -112,10 +127,12 @@ describe("createSafeFetch", () => {
       },
     });
 
-    const response = await createSafeFetch(harness.deps)("https://jobs.example.com/start", {
-      headers: { accept: "application/json" },
-      cache: "no-store",
-    });
+    const response = await createSafeFetchForTesting(harness.deps)(
+      "https://jobs.example.com/start",
+      {
+        headers: { accept: "application/json" },
+      },
+    );
 
     expect(await response.text()).toBe("job payload");
     expect(response.headers.get("x-fixture")).toBe("final");
@@ -125,13 +142,61 @@ describe("createSafeFetch", () => {
     ]);
     expect(calls.map(({ redirect }) => redirect)).toEqual(["manual", "manual"]);
     expect(calls.map(({ accept }) => accept)).toEqual(["application/json", "application/json"]);
-    expect(calls.map(({ cache }) => cache)).toEqual(["no-store", "no-store"]);
+    expect(calls.map(({ cache }) => cache)).toEqual([undefined, undefined]);
     expect(harness.dispatchers.map(({ address }) => address)).toEqual(["8.8.8.8", "9.9.9.9"]);
     expect(calls.map(({ dispatcher }) => dispatcher)).toEqual(
       harness.dispatchers.map(({ dispatcher }) => dispatcher),
     );
     expect(harness.dispatchers.every(({ closed }) => closed)).toBe(true);
     expect(redirectBodyCanceled).toBe(true);
+  });
+
+  it("drops hostile RequestInit metadata and forces no referrer across origins", async () => {
+    const calls: Array<{ init: RequestInit; url: string }> = [];
+    const harness = createHarness({
+      request: async (url, init) => {
+        calls.push({ init, url });
+        if (calls.length === 1) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://other.example/final?visible=1" },
+          });
+        }
+        return new Response("job payload");
+      },
+    });
+
+    await createSafeFetchForTesting(harness.deps)("https://jobs.example.com/private/start", {
+      cache: "reload",
+      credentials: "include",
+      headers: { accept: "application/json" },
+      integrity: "sha256-attacker-controlled",
+      keepalive: true,
+      mode: "same-origin",
+      referrer: "https://secret.example/account?access_token=do-not-leak",
+      referrerPolicy: "unsafe-url",
+    });
+
+    expect(calls.map(({ url }) => url)).toEqual([
+      "https://jobs.example.com/private/start",
+      "https://other.example/final?visible=1",
+    ]);
+    for (const { init } of calls) {
+      expect(init).toMatchObject({
+        credentials: "omit",
+        method: "GET",
+        redirect: "manual",
+        referrer: "",
+        referrerPolicy: "no-referrer",
+      });
+      expect(new Headers(init.headers).get("accept")).toBe("application/json");
+      expect(new Headers(init.headers).has("referer")).toBe(false);
+      expect(init).not.toHaveProperty("body");
+      expect(init).not.toHaveProperty("cache");
+      expect(init).not.toHaveProperty("integrity");
+      expect(init).not.toHaveProperty("keepalive");
+      expect(init).not.toHaveProperty("mode");
+    }
   });
 
   it("rejects a redirect to the cloud metadata address before connecting", async () => {
@@ -155,9 +220,9 @@ describe("createSafeFetch", () => {
       },
     });
 
-    await expect(createSafeFetch(harness.deps)("https://jobs.example.com")).rejects.toThrow(
-      "non-public address",
-    );
+    await expect(
+      createSafeFetchForTesting(harness.deps)("https://jobs.example.com"),
+    ).rejects.toThrow("non-public address");
     expect(calls).toEqual(["https://jobs.example.com/"]);
     expect(harness.dispatchers).toHaveLength(1);
     expect(redirectBodyCanceled).toBe(true);
@@ -178,9 +243,9 @@ describe("createSafeFetch", () => {
         ),
     });
 
-    await expect(createSafeFetch(harness.deps)("https://jobs.example.com")).rejects.toThrow(
-      "invalid redirect location",
-    );
+    await expect(
+      createSafeFetchForTesting(harness.deps)("https://jobs.example.com"),
+    ).rejects.toThrow("invalid redirect location");
     expect(bodyCanceled).toBe(true);
     expect(harness.dispatchers[0]?.closed).toBe(true);
   });
@@ -199,9 +264,9 @@ describe("createSafeFetch", () => {
       },
     });
 
-    await expect(createSafeFetch(harness.deps)("https://jobs.example.com/start")).rejects.toThrow(
-      "non-public address",
-    );
+    await expect(
+      createSafeFetchForTesting(harness.deps)("https://jobs.example.com/start"),
+    ).rejects.toThrow("non-public address");
     expect(resolution).toBe(2);
     expect(calls).toEqual(["https://jobs.example.com/start"]);
     expect(harness.dispatchers.map(({ address }) => address)).toEqual(["8.8.8.8"]);
@@ -220,9 +285,9 @@ describe("createSafeFetch", () => {
       },
     });
 
-    await expect(createSafeFetch(harness.deps)("https://jobs.example.com/0")).rejects.toThrow(
-      "too many redirects",
-    );
+    await expect(
+      createSafeFetchForTesting(harness.deps)("https://jobs.example.com/0"),
+    ).rejects.toThrow("too many redirects");
     expect(calls).toHaveLength(6);
     expect(calls.at(-1)).toBe("https://jobs.example.com/5");
   });
@@ -242,9 +307,9 @@ describe("createSafeFetch", () => {
         ),
     });
 
-    await expect(createSafeFetch(harness.deps)("https://jobs.example.com")).rejects.toThrow(
-      "response exceeds 10 MiB limit",
-    );
+    await expect(
+      createSafeFetchForTesting(harness.deps)("https://jobs.example.com"),
+    ).rejects.toThrow("response exceeds 10 MiB limit");
     expect(bodyCanceled).toBe(true);
     expect(harness.dispatchers[0]?.closed).toBe(true);
   });
@@ -266,9 +331,9 @@ describe("createSafeFetch", () => {
         ),
     });
 
-    await expect(createSafeFetch(harness.deps)("https://jobs.example.com")).rejects.toThrow(
-      "response exceeds 10 MiB limit",
-    );
+    await expect(
+      createSafeFetchForTesting(harness.deps)("https://jobs.example.com"),
+    ).rejects.toThrow("response exceeds 10 MiB limit");
     expect(bodyCanceled).toBe(true);
     expect(harness.dispatchers[0]?.closed).toBe(true);
   });
@@ -298,11 +363,50 @@ describe("createSafeFetch", () => {
       },
     });
 
-    await expect(createSafeFetch(harness.deps)("https://jobs.example.com")).rejects.toThrow(
-      "network timeout",
-    );
+    await expect(
+      createSafeFetchForTesting(harness.deps)("https://jobs.example.com"),
+    ).rejects.toThrow("network timeout");
     expect(scheduledDelay).toBe(20_000);
     expect(timeoutCanceled).toBe(true);
+    expect(harness.dispatchers[0]?.closed).toBe(true);
+  });
+
+  it("aborts and cancels a response body when the timeout expires during streaming", async () => {
+    let bodyCanceled = false;
+    let firstChunkDelivered = false;
+    let fireTimeout: (() => void) | undefined;
+    const harness = createHarness({
+      request: async () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                if (firstChunkDelivered) return;
+                firstChunkDelivered = true;
+                controller.enqueue(new Uint8Array([1, 2, 3]));
+                queueMicrotask(() => fireTimeout?.());
+              },
+              cancel() {
+                bodyCanceled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+      scheduleTimeout: (callback) => {
+        fireTimeout = callback;
+        return Symbol("timeout");
+      },
+      cancelTimeout: () => undefined,
+    });
+
+    await expect(
+      createSafeFetchForTesting(harness.deps)("https://jobs.example.com"),
+    ).rejects.toThrow("network timeout");
+    await Promise.resolve();
+
+    expect(firstChunkDelivered).toBe(true);
+    expect(bodyCanceled).toBe(true);
     expect(harness.dispatchers[0]?.closed).toBe(true);
   });
 
@@ -327,7 +431,7 @@ describe("createSafeFetch", () => {
       cancelTimeout: () => undefined,
     });
 
-    const outcome = createSafeFetch(harness.deps)("https://jobs.example.com").catch(
+    const outcome = createSafeFetchForTesting(harness.deps)("https://jobs.example.com").catch(
       (error: unknown) => error,
     );
     await Promise.resolve();
@@ -349,7 +453,7 @@ describe("createSafeFetch", () => {
       },
       request: async () => new Response("unused"),
     });
-    const safeFetch = createSafeFetch(harness.deps);
+    const safeFetch = createSafeFetchForTesting(harness.deps);
 
     await expect(safeFetch("https://jobs.example.com", { method: "POST" })).rejects.toThrow(
       "GET requests only",
@@ -366,7 +470,7 @@ describe("createSafeFetch", () => {
     expect(resolutionCount).toBe(0);
   });
 
-  it("preserves final response status, headers, and bytes after bounded streaming", async () => {
+  it("preserves final response metadata and bytes after bounded streaming", async () => {
     const harness = createHarness({
       request: async () =>
         new Response(new Uint8Array([0, 1, 2, 255]), {
@@ -376,13 +480,50 @@ describe("createSafeFetch", () => {
         }),
     });
 
-    const response = await createSafeFetch(harness.deps)("https://jobs.example.com");
+    const response = await createSafeFetchForTesting(harness.deps)("https://jobs.example.com");
 
     expect(response.status).toBe(201);
     expect(response.statusText).toBe("Created");
     expect(response.headers.get("x-result")).toBe("ok");
+    expect(response.url).toBe("https://jobs.example.com/");
+    expect(response.redirected).toBe(false);
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([0, 1, 2, 255]));
     expect(harness.dispatchers[0]?.closed).toBe(true);
+  });
+
+  it("reports the final redirected URL and removes stale encoded-body headers", async () => {
+    let requestCount = 0;
+    const harness = createHarness({
+      request: async () => {
+        requestCount += 1;
+        if (requestCount === 1) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://other.example/final" },
+          });
+        }
+        return new Response("expanded payload", {
+          headers: {
+            "content-encoding": "gzip",
+            "content-length": "2",
+            "content-type": "text/plain",
+            "x-result": "ok",
+          },
+        });
+      },
+    });
+
+    const response = await createSafeFetchForTesting(harness.deps)(
+      "https://jobs.example.com/start",
+    );
+
+    expect(await response.text()).toBe("expanded payload");
+    expect(response.url).toBe("https://other.example/final");
+    expect(response.redirected).toBe(true);
+    expect(response.headers.get("content-encoding")).toBeNull();
+    expect(response.headers.get("content-length")).toBeNull();
+    expect(response.headers.get("content-type")).toBe("text/plain");
+    expect(response.headers.get("x-result")).toBe("ok");
   });
 });
 
@@ -410,5 +551,32 @@ describe("createPinnedConnectOptions", () => {
 
     expect(options.servername).toBe("jobs.example.com");
     expect(lookup).toEqual({ address: "8.8.8.8", family: 4 });
+  });
+
+  it("pins an IPv6 address for lookup({ all: true }) while preserving hostname SNI", async () => {
+    const options = createPinnedConnectOptions({
+      url: new URL("https://jobs.example.com/openings"),
+      hostname: "jobs.example.com",
+      addresses: ["2606:4700:4700::1111"],
+    });
+
+    const lookup = await new Promise<Array<{ address: string; family: number }>>(
+      (resolve, reject) => {
+        options.lookup("rebound.example.net", { all: true }, (error, addresses) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          if (!Array.isArray(addresses)) {
+            reject(new Error("unexpected lookup result"));
+            return;
+          }
+          resolve(addresses);
+        });
+      },
+    );
+
+    expect(options.servername).toBe("jobs.example.com");
+    expect(lookup).toEqual([{ address: "2606:4700:4700::1111", family: 6 }]);
   });
 });

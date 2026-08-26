@@ -125,6 +125,18 @@ describe("Lever adapter", () => {
     expect(ScrapeResultSchema.safeParse(result).success).toBe(true);
   });
 
+  it("rejects a changed object envelope instead of treating it as an empty board", async () => {
+    const result = await createLeverAdapter(jsonFetch({ postings: [] }).fetch).scrape(source);
+
+    expect(result).toMatchObject({
+      complete: false,
+      emptyResultConfirmed: false,
+      jobs: [],
+      diagnostics: [{ category: "payload_invalid", retryable: false }],
+    });
+    expect(ScrapeResultSchema.safeParse(result).success).toBe(true);
+  });
+
   it("returns a payload diagnostic without fetching when site configuration is unavailable", async () => {
     let requested = false;
     const result = await createLeverAdapter(async () => {
