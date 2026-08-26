@@ -16,6 +16,8 @@ describe("classifyTitle", () => {
     "Engineering Manager",
     "Software Engineer Intern",
     "QA Automation Engineer",
+    "Software Engineer - Test Automation",
+    "Software Developer in Test",
     "Senior Solutions Engineer",
     "Machine Learning Engineer",
   ])("excludes %s", (title) => {

@@ -14,7 +14,7 @@ export type MatchClassification = TitleClassification & {
 const EXCLUSIONS = [
   ["manager", /\b(manager|director|vice president|vp)\b/i],
   ["internship", /\b(intern|internship)\b/i],
-  ["qa-test", /\b(qa|quality assurance|test engineer|sdet)\b/i],
+  ["qa-test", /\b(qa|quality assurance|test engineer|sdet|test automation|developer in test|engineer in test)\b/i],
   ["data-ml", /\b(data engineer|machine learning engineer|ml engineer)\b/i],
   ["security", /\bsecurity engineer\b/i],
   ["solutions-sales-support", /\b(solutions|sales|support) engineer\b/i],
