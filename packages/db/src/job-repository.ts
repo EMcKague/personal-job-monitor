@@ -1,5 +1,5 @@
 import type { ExtractTablesWithRelations } from "drizzle-orm";
-import { and, eq, lte, notInArray, sql } from "drizzle-orm";
+import { and, eq, isNull, lte, notInArray, sql } from "drizzle-orm";
 import type { PostgresJsTransaction } from "drizzle-orm/postgres-js";
 import * as schema from "./schema";
 import { jobEvents, jobs, jobVersions, sources, type Job } from "./schema";
@@ -68,10 +68,14 @@ export async function findJobByIdentity(
   tx: JobTransaction,
   input: { sourceId: string; sourceJobId: string | null; canonicalUrl: string },
 ): Promise<Job | null> {
-  const identity = input.sourceJobId
-    ? and(eq(jobs.sourceId, input.sourceId), eq(jobs.sourceJobId, input.sourceJobId))
-    : and(eq(jobs.sourceId, input.sourceId), eq(jobs.canonicalUrl, input.canonicalUrl));
-  const [job] = await tx.select().from(jobs).where(identity).limit(1);
+  if (input.sourceJobId === null) {
+    return findFallbackJobByCanonicalUrl(tx, input);
+  }
+  const [job] = await tx
+    .select()
+    .from(jobs)
+    .where(and(eq(jobs.sourceId, input.sourceId), eq(jobs.sourceJobId, input.sourceJobId)))
+    .limit(1);
   return job ?? null;
 }
 
@@ -86,7 +90,7 @@ export async function findFallbackJobByCanonicalUrl(
       and(
         eq(jobs.sourceId, input.sourceId),
         eq(jobs.canonicalUrl, input.canonicalUrl),
-        sql`${jobs.sourceJobId} is null`,
+        isNull(jobs.sourceJobId),
       ),
     )
     .limit(1);
@@ -100,7 +104,7 @@ export async function promoteFallbackJob(
   const [promoted] = await tx
     .update(jobs)
     .set({ sourceJobId: input.sourceJobId })
-    .where(and(eq(jobs.id, input.jobId), sql`${jobs.sourceJobId} is null`))
+    .where(and(eq(jobs.id, input.jobId), isNull(jobs.sourceJobId)))
     .returning();
   if (!promoted) throw new Error(`fallback job cannot be promoted: ${input.jobId}`);
   return promoted;

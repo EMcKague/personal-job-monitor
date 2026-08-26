@@ -353,6 +353,50 @@ describe("transactional scrape-result ingestion", () => {
     }
   });
 
+  it("creates and reloads only the fallback row when stable rows share its URL", async () => {
+    const sharedUrl = "https://jobs.example.com/stable-and-fallback";
+    const stableRows = await createInput(
+      firstInput.source,
+      softwareJob({ sourceJobId: "stable-one", canonicalUrl: sharedUrl }),
+      softwareJob({
+        sourceJobId: "stable-two",
+        canonicalUrl: sharedUrl,
+        title: "Senior Web Developer",
+      }),
+    );
+    await ingestScrapeResult(testDb, stableRows);
+    const fallbackComplete = await createInput(
+      firstInput.source,
+      softwareJob({ sourceJobId: null, canonicalUrl: sharedUrl }),
+    );
+    const fallback = {
+      ...fallbackComplete,
+      result: { ...fallbackComplete.result, complete: false },
+    };
+    const peerDb = createPeerDatabase();
+    try {
+      const [first, second] = await Promise.all([
+        ingestScrapeResult(testDb, fallback),
+        ingestScrapeResult(peerDb, fallback),
+      ]);
+
+      expect(first.discovered + second.discovered).toBe(1);
+      const stored = await testDb.select({ id: jobs.id, sourceJobId: jobs.sourceJobId }).from(jobs);
+      expect(stored).toHaveLength(3);
+      expect(stored.filter(({ sourceJobId }) => sourceJobId === null)).toHaveLength(1);
+      expect(
+        stored
+          .map(({ sourceJobId }) => sourceJobId)
+          .filter((sourceJobId) => sourceJobId !== null)
+          .sort(),
+      ).toEqual(["stable-one", "stable-two"]);
+      expect(await countRows(jobVersions)).toBe(3);
+      expect(await countRows(jobEvents)).toBe(3);
+    } finally {
+      await peerDb.close();
+    }
+  });
+
   it("promotes a URL-fallback row when a stable ID later appears without rediscovery", async () => {
     const fallback = await createInput(
       firstInput.source,
@@ -456,6 +500,112 @@ describe("transactional scrape-result ingestion", () => {
     expect(
       (await testDb.select().from(jobs).where(eq(jobs.sourceJobId, "software-123")))[0]?.active,
     ).toBe(true);
+  });
+
+  it("stores stale changed content as history without replacing current job state", async () => {
+    const latestAt = new Date("2026-08-26T14:00:00Z");
+    const latest = await createInput(
+      firstInput.source,
+      softwareJob({
+        canonicalUrl: "https://jobs.example.com/current",
+        title: "Principal Software Engineer",
+        descriptionHtml: "<p>Newest current description</p>",
+      }),
+    );
+    await ingestScrapeResult(testDb, { ...latest, observedAt: latestAt });
+    const beforeStale = await getOnlyJob();
+    const stale = await createInput(
+      firstInput.source,
+      softwareJob({
+        canonicalUrl: "https://jobs.example.com/stale",
+        title: "Senior Web Developer",
+        descriptionHtml: "<p>Older stale description</p>",
+      }),
+    );
+
+    const summary = await ingestScrapeResult(testDb, {
+      ...stale,
+      observedAt: new Date("2026-08-26T13:00:00Z"),
+    });
+
+    expect(summary).toMatchObject({ discovered: 0, updated: 0, reactivated: 0 });
+    expect(await getOnlyJob()).toMatchObject({
+      id: beforeStale.id,
+      canonicalUrl: "https://jobs.example.com/current",
+      title: "Principal Software Engineer",
+      titleFamily: "software-engineer",
+      seniority: "principal",
+      descriptionText: "Newest current description",
+      contentHash: beforeStale.contentHash,
+      lastSeenAt: latestAt,
+      active: true,
+      inactiveAt: null,
+    });
+    expect(await countRows(jobVersions)).toBe(2);
+    expect(await countRows(jobEvents)).toBe(1);
+  });
+
+  it("does not let stale presence reverse a newer inactivation", async () => {
+    const latestSeenAt = new Date("2026-08-26T14:00:00Z");
+    await ingestScrapeResult(testDb, { ...firstInput, observedAt: latestSeenAt });
+    const inactiveAt = new Date("2026-08-26T15:00:00Z");
+    const missing = await createEmptyInput(firstInput.source, {
+      complete: true,
+      emptyResultConfirmed: true,
+    });
+    await ingestScrapeResult(testDb, { ...missing, observedAt: inactiveAt });
+    const stale = await createInput(
+      firstInput.source,
+      softwareJob({ descriptionHtml: "<p>Stale returning content</p>" }),
+    );
+
+    const summary = await ingestScrapeResult(testDb, {
+      ...stale,
+      observedAt: new Date("2026-08-26T13:00:00Z"),
+    });
+
+    expect(summary).toMatchObject({ discovered: 0, updated: 0, reactivated: 0 });
+    expect(await getOnlyJob()).toMatchObject({
+      active: false,
+      inactiveAt,
+      lastSeenAt: latestSeenAt,
+      descriptionText:
+        "Minimum qualifications Five years building web apps Preferred qualifications TypeScript experience",
+    });
+    expect(await countRows(jobVersions)).toBe(2);
+    expect(await countRows(jobEvents)).toBe(2);
+  });
+
+  it("applies a genuinely newer update even when its version was first seen stale", async () => {
+    const latest = await createInput(
+      firstInput.source,
+      softwareJob({ descriptionHtml: "<p>Current version</p>" }),
+    );
+    await ingestScrapeResult(testDb, {
+      ...latest,
+      observedAt: new Date("2026-08-26T14:00:00Z"),
+    });
+    const alternate = await createInput(
+      firstInput.source,
+      softwareJob({ descriptionHtml: "<p>Alternate version</p>" }),
+    );
+    await ingestScrapeResult(testDb, {
+      ...alternate,
+      observedAt: new Date("2026-08-26T13:00:00Z"),
+    });
+
+    const newer = await ingestScrapeResult(testDb, {
+      ...alternate,
+      observedAt: new Date("2026-08-26T15:00:00Z"),
+    });
+
+    expect(newer).toMatchObject({ discovered: 0, updated: 1, reactivated: 0 });
+    expect(await getOnlyJob()).toMatchObject({
+      descriptionText: "Alternate version",
+      lastSeenAt: new Date("2026-08-26T15:00:00Z"),
+    });
+    expect(await countRows(jobVersions)).toBe(2);
+    expect(await countRows(jobEvents)).toBe(2);
   });
 
   it("persists excluded developer-adjacent jobs without reporting them as matches", async () => {

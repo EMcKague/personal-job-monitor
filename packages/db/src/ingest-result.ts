@@ -131,6 +131,7 @@ export async function ingestScrapeResult(
 
     for (const normalized of normalizedJobs) {
       const values = currentJobValues(input, normalized);
+      let pendingPromotion: string | null = null;
       let stored = await findJobByIdentity(tx, {
         sourceId: input.source.id,
         sourceJobId: normalized.sourceJobId,
@@ -143,10 +144,8 @@ export async function ingestScrapeResult(
           canonicalUrl: normalized.canonicalUrl,
         });
         if (fallback) {
-          stored = await promoteFallbackJob(tx, {
-            jobId: fallback.id,
-            sourceJobId: normalized.sourceJobId,
-          });
+          stored = fallback;
+          pendingPromotion = normalized.sourceJobId;
         }
       }
 
@@ -180,8 +179,26 @@ export async function ingestScrapeResult(
         }
       }
 
-      const wasInactive = !stored.active;
+      const stateWatermark =
+        stored.inactiveAt && stored.inactiveAt > stored.lastSeenAt
+          ? stored.inactiveAt
+          : stored.lastSeenAt;
       const contentChanged = stored.contentHash !== normalized.contentHash;
+      if (input.observedAt < stateWatermark) {
+        if (contentChanged) {
+          await insertJobVersion(tx, versionValues(input, stored.id, normalized));
+        }
+        observedJobIds.push(stored.id);
+        continue;
+      }
+
+      if (pendingPromotion) {
+        stored = await promoteFallbackJob(tx, {
+          jobId: stored.id,
+          sourceJobId: pendingPromotion,
+        });
+      }
+      const wasInactive = !stored.active;
       stored = await updateObservedJob(tx, stored.id, {
         ...values,
         lastSeenAt: input.observedAt,
