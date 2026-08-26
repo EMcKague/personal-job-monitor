@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { companies, jobs, notificationOutbox, notifications, sources } from "./schema";
+import {
+  companies,
+  jobs,
+  normalizeSourceUrl,
+  notificationOutbox,
+  notifications,
+  sources,
+} from "./schema";
 import {
   archiveSource,
   createCompany,
@@ -114,7 +121,7 @@ describe("company and source repository", () => {
     expect(await testDb.select().from(sources)).toHaveLength(2);
   });
 
-  it("enforces default HTTPS port equivalence at the database boundary", async () => {
+  it("rejects a default HTTPS port and uniquely stores the canonical URL", async () => {
     const company = await createCompany(testDb, { name: "Default Port", kind: "standard" });
     const values = {
       companyId: company.id,
@@ -125,7 +132,11 @@ describe("company and source repository", () => {
       runtime: "vercel" as const,
     };
 
-    await testDb.insert(sources).values({ ...values, url: "https://example.com:443/jobs" });
+    await expect(
+      testDb.insert(sources).values({ ...values, url: "https://example.com:443/jobs" }),
+    ).rejects.toThrow();
+
+    await testDb.insert(sources).values({ ...values, url: "https://example.com/jobs" });
 
     await expect(
       testDb.insert(sources).values({ ...values, url: "https://example.com/jobs" }),
@@ -153,6 +164,51 @@ describe("company and source repository", () => {
     expect(withSlash.id).not.toBe(withoutSlash.id);
     expect(withSlash.url).toBe("https://example.com/jobs?next=/");
   });
+
+  it.each([
+    ["empty query marker", "https://example.com/jobs?", "https://example.com/jobs"],
+    ["dot-segment path", "https://example.com/a/../jobs", "https://example.com/jobs"],
+    ["zero-padded default port", "https://example.com:0443/jobs", "https://example.com/jobs"],
+    [
+      "zero-padded nondefault port",
+      "https://example.com:0444/jobs",
+      "https://example.com:444/jobs",
+    ],
+    ["default port", "https://example.com:443/jobs", "https://example.com/jobs"],
+    ["backslash path", "https://example.com\\jobs", "https://example.com/jobs"],
+    ["query value slash", "https://example.com/jobs?next=/", "https://example.com/jobs?next=/"],
+  ])(
+    "keeps repository and database canonical URL parity for %s",
+    async (label, inputUrl, canonicalUrl) => {
+      const company = await createCompany(testDb, { name: `Canonical ${label}`, kind: "standard" });
+      const values = {
+        companyId: company.id,
+        name: `${label} jobs`,
+        detectedAdapterType: "static-html",
+        detectedRuntime: "vercel" as const,
+        adapterType: "static-html",
+        runtime: "vercel" as const,
+      };
+
+      const source = await createSource(testDb, {
+        companyId: company.id,
+        name: `${label} repository jobs`,
+        url: inputUrl,
+        adapterType: "static-html",
+        runtime: "vercel",
+      });
+      expect(normalizeSourceUrl(inputUrl)).toBe(canonicalUrl);
+      expect(source.url).toBe(canonicalUrl);
+      await expect(
+        testDb.insert(sources).values({ ...values, url: canonicalUrl, archivedAt: noon }),
+      ).resolves.toBeDefined();
+      if (inputUrl !== canonicalUrl) {
+        await expect(
+          testDb.insert(sources).values({ ...values, url: inputUrl, archivedAt: noon }),
+        ).rejects.toThrow();
+      }
+    },
+  );
 
   it("resolves concurrent source onboarding to one active URL identity", async () => {
     const company = await createCompany(testDb, { name: "Concurrent", kind: "standard" });
@@ -449,25 +505,69 @@ describe("notification outbox", () => {
     });
     const [firstClaim] = await claimOutbox(testDb, noon, 1);
     const [secondClaim] = await claimOutbox(testDb, new Date(noon.getTime() + 300_001), 1);
-    if (!firstClaim?.lockedUntil || !secondClaim?.lockedUntil) {
+    if (!firstClaim?.claimToken || !secondClaim?.claimToken) {
       throw new Error("expected fenced outbox claims");
     }
 
     await markOutboxDelivered(testDb, {
       id: secondClaim.id,
-      lockedUntil: secondClaim.lockedUntil,
+      claimToken: secondClaim.claimToken,
       deliveredAt: new Date(noon.getTime() + 300_002),
     });
     await expect(
       markOutboxFailed(testDb, {
         id: firstClaim.id,
-        lockedUntil: firstClaim.lockedUntil,
+        claimToken: firstClaim.claimToken,
         failedAt: new Date(noon.getTime() + 300_003),
         nextAttemptAt: new Date(noon.getTime() + 360_000),
         error: "stale worker",
         terminal: false,
       }),
     ).rejects.toThrow(firstClaim.id);
+
+    const [stored] = await testDb
+      .select()
+      .from(notificationOutbox)
+      .where(eq(notificationOutbox.id, firstClaim.id));
+    expect(stored?.status).toBe("delivered");
+  });
+
+  it("uses a unique claim token when a failed claim is reclaimed with the same time", async () => {
+    await enqueueOutbox(testDb, {
+      type: "immediate",
+      idempotencyKey: "same-time-reclaim",
+      payload: {},
+      now: noon,
+    });
+    const [firstClaim] = await claimOutbox(testDb, noon, 1);
+    if (!firstClaim?.claimToken) throw new Error("expected first outbox claim");
+    const firstToken = firstClaim.claimToken;
+
+    await markOutboxFailed(testDb, {
+      id: firstClaim.id,
+      claimToken: firstToken,
+      failedAt: noon,
+      nextAttemptAt: noon,
+      error: "retry",
+      terminal: false,
+    });
+    const [secondClaim] = await claimOutbox(testDb, noon, 1);
+    if (!secondClaim?.claimToken) throw new Error("expected second outbox claim");
+    const secondToken = secondClaim.claimToken;
+
+    expect(secondToken).not.toBe(firstToken);
+    await expect(
+      markOutboxDelivered(testDb, {
+        id: firstClaim.id,
+        claimToken: firstToken,
+        deliveredAt: new Date(noon.getTime() + 1),
+      }),
+    ).rejects.toThrow(firstClaim.id);
+    await markOutboxDelivered(testDb, {
+      id: secondClaim.id,
+      claimToken: secondToken,
+      deliveredAt: new Date(noon.getTime() + 2),
+    });
 
     const [stored] = await testDb
       .select()
@@ -492,18 +592,18 @@ describe("notification outbox", () => {
     const claims = await claimOutbox(testDb, noon, 10);
     const deliveredClaim = claims.find((row) => row.id === delivered.id);
     const failedClaim = claims.find((row) => row.id === failed.id);
-    if (!deliveredClaim?.lockedUntil || !failedClaim?.lockedUntil) {
+    if (!deliveredClaim?.claimToken || !failedClaim?.claimToken) {
       throw new Error("expected fenced outbox claims");
     }
 
     await markOutboxDelivered(testDb, {
       id: delivered.id,
-      lockedUntil: deliveredClaim.lockedUntil,
+      claimToken: deliveredClaim.claimToken,
       deliveredAt: noon,
     });
     await markOutboxFailed(testDb, {
       id: failed.id,
-      lockedUntil: failedClaim.lockedUntil,
+      claimToken: failedClaim.claimToken,
       failedAt: noon,
       nextAttemptAt: new Date(noon.getTime() + 60_000),
       error: "temporary",
@@ -520,7 +620,7 @@ describe("notification outbox", () => {
     await expect(
       markOutboxDelivered(testDb, {
         id: randomUUID(),
-        lockedUntil: new Date(noon.getTime() + 300_000),
+        claimToken: randomUUID(),
         deliveredAt: noon,
       }),
     ).rejects.toThrow();

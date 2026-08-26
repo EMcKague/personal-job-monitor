@@ -99,11 +99,13 @@ CREATE TABLE "notification_outbox" (
 	"attempts" integer DEFAULT 0 NOT NULL,
 	"next_attempt_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"locked_until" timestamp with time zone,
+	"claim_token" uuid,
 	"last_error" text,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "notification_outbox_idempotency_key_unique" UNIQUE("idempotency_key"),
-	CONSTRAINT "notification_outbox_attempts_nonnegative" CHECK ("notification_outbox"."attempts" >= 0)
+	CONSTRAINT "notification_outbox_attempts_nonnegative" CHECK ("notification_outbox"."attempts" >= 0),
+	CONSTRAINT "notification_outbox_claim_state" CHECK (("notification_outbox"."status" = 'sending' and "notification_outbox"."claim_token" is not null and "notification_outbox"."locked_until" is not null) or ("notification_outbox"."status" <> 'sending' and "notification_outbox"."claim_token" is null))
 );
 --> statement-breakpoint
 CREATE TABLE "notifications" (
@@ -183,7 +185,8 @@ CREATE TABLE "sources" (
 	"archived_at" timestamp with time zone,
 	CONSTRAINT "sources_last_job_count_nonnegative" CHECK ("sources"."last_job_count" is null or "sources"."last_job_count" >= 0),
 	CONSTRAINT "sources_consecutive_failures_nonnegative" CHECK ("sources"."consecutive_failures" >= 0),
-	CONSTRAINT "sources_consecutive_budget_failures_nonnegative" CHECK ("sources"."consecutive_budget_failures" >= 0)
+	CONSTRAINT "sources_consecutive_budget_failures_nonnegative" CHECK ("sources"."consecutive_budget_failures" >= 0),
+	CONSTRAINT "sources_url_canonical" CHECK ("sources"."url" = (regexp_replace(regexp_replace(lower(regexp_replace(regexp_replace(btrim("sources"."url"), '#.*$', ''), '^([^:]+://[^/?#]+).*$', '\1')), '^https://(.+):0*443$', 'https://\1'), '^http://(.+):0*80$', 'http://\1') || regexp_replace(split_part(regexp_replace(regexp_replace(btrim("sources"."url"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?', 1), '/+$', '') || case when strpos(regexp_replace(regexp_replace(btrim("sources"."url"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?') = 0 or regexp_replace(regexp_replace(btrim("sources"."url"), '#.*$', ''), '^[^:]+://[^/?#]+', '') ~ '\?$' then '' else substring(regexp_replace(regexp_replace(btrim("sources"."url"), '#.*$', ''), '^[^:]+://[^/?#]+', '') from strpos(regexp_replace(regexp_replace(btrim("sources"."url"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?')) end) and "sources"."url" ~ '^https://(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(:0|:[1-9][0-9]*)?(/[^?#]*)?(\?[^#]+)?$' and strpos(split_part(regexp_replace("sources"."url", '^[^:]+://[^/?#]+', ''), '?', 1), chr(92)) = 0 and lower(split_part(regexp_replace("sources"."url", '^[^:]+://[^/?#]+', ''), '?', 1)) !~ '(^|/)(\.|%2e){1,2}(/|$)')
 );
 --> statement-breakpoint
 ALTER TABLE "job_events" ADD CONSTRAINT "job_events_scan_run_id_scan_runs_id_fk" FOREIGN KEY ("scan_run_id") REFERENCES "public"."scan_runs"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
@@ -210,6 +213,6 @@ CREATE INDEX "notification_outbox_claim_idx" ON "notification_outbox" USING btre
 CREATE UNIQUE INDEX "notifications_outbox_id_uidx" ON "notifications" USING btree ("outbox_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "source_scans_run_source_uidx" ON "source_scans" USING btree ("scan_run_id","source_id");--> statement-breakpoint
 CREATE INDEX "source_scans_source_id_idx" ON "source_scans" USING btree ("source_id");--> statement-breakpoint
-CREATE UNIQUE INDEX "sources_active_normalized_url_uidx" ON "sources" USING btree ((regexp_replace(regexp_replace(lower(regexp_replace(regexp_replace(btrim("url"), '#.*$', ''), '^([^:]+://[^/?#]+).*$', '\1')), '^https://(.+):443$', 'https://\1'), '^http://(.+):80$', 'http://\1') || regexp_replace(split_part(regexp_replace(regexp_replace(btrim("url"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?', 1), '/+$', '') || case when strpos(regexp_replace(regexp_replace(btrim("url"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?') = 0 then '' else substring(regexp_replace(regexp_replace(btrim("url"), '#.*$', ''), '^[^:]+://[^/?#]+', '') from strpos(regexp_replace(regexp_replace(btrim("url"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?')) end)) WHERE "sources"."archived_at" is null;--> statement-breakpoint
+CREATE UNIQUE INDEX "sources_active_normalized_url_uidx" ON "sources" USING btree ("url") WHERE "sources"."archived_at" is null;--> statement-breakpoint
 CREATE INDEX "sources_lease_eligibility_idx" ON "sources" USING btree ("runtime","status","active","lease_expires_at");--> statement-breakpoint
 CREATE INDEX "sources_company_id_idx" ON "sources" USING btree ("company_id");

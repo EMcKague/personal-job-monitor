@@ -12,13 +12,13 @@ export type EnqueueOutboxInput = {
 
 export type DeliveredOutboxInput = {
   id: string;
-  lockedUntil: Date;
+  claimToken: string;
   deliveredAt: Date;
 };
 
 export type FailedOutboxInput = {
   id: string;
-  lockedUntil: Date;
+  claimToken: string;
   failedAt: Date;
   nextAttemptAt: Date;
   error: string;
@@ -78,6 +78,7 @@ export async function claimOutbox(db: Database, now: Date, limit: number): Promi
       .set({
         status: "sending",
         lockedUntil: new Date(now.getTime() + 300_000),
+        claimToken: sql`gen_random_uuid()`,
         updatedAt: now,
       })
       .where(
@@ -96,12 +97,18 @@ export async function markOutboxDelivered(
 ): Promise<void> {
   const [updated] = await db
     .update(notificationOutbox)
-    .set({ status: "delivered", lockedUntil: null, lastError: null, updatedAt: input.deliveredAt })
+    .set({
+      status: "delivered",
+      lockedUntil: null,
+      claimToken: null,
+      lastError: null,
+      updatedAt: input.deliveredAt,
+    })
     .where(
       and(
         eq(notificationOutbox.id, input.id),
         eq(notificationOutbox.status, "sending"),
-        eq(notificationOutbox.lockedUntil, input.lockedUntil),
+        eq(notificationOutbox.claimToken, input.claimToken),
       ),
     )
     .returning({ id: notificationOutbox.id });
@@ -116,6 +123,7 @@ export async function markOutboxFailed(db: Database, input: FailedOutboxInput): 
       attempts: sql`${notificationOutbox.attempts} + 1`,
       nextAttemptAt: input.nextAttemptAt,
       lockedUntil: null,
+      claimToken: null,
       lastError: input.error,
       updatedAt: input.failedAt,
     })
@@ -123,7 +131,7 @@ export async function markOutboxFailed(db: Database, input: FailedOutboxInput): 
       and(
         eq(notificationOutbox.id, input.id),
         eq(notificationOutbox.status, "sending"),
-        eq(notificationOutbox.lockedUntil, input.lockedUntil),
+        eq(notificationOutbox.claimToken, input.claimToken),
       ),
     )
     .returning({ id: notificationOutbox.id });

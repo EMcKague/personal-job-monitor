@@ -3,7 +3,6 @@ import type { Database } from "./client";
 import {
   companies,
   normalizeSourceUrl,
-  normalizedSourceUrlIdentity,
   sources,
   type Company,
   type CompanyKind,
@@ -131,9 +130,7 @@ export async function createSource(db: Database, input: CreateSourceInput): Prom
   const [existing] = await db
     .select()
     .from(sources)
-    .where(
-      and(isNull(sources.archivedAt), sql`${normalizedSourceUrlIdentity(sources.url)} = ${url}`),
-    )
+    .where(and(isNull(sources.archivedAt), eq(sources.url, url)))
     .limit(1);
   if (!existing) throw new Error(`source identity conflict could not be reloaded: ${url}`);
   return existing;

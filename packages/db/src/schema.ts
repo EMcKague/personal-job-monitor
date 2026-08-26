@@ -55,18 +55,21 @@ const timestamps = {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 };
 
-export function normalizedSourceUrlIdentity(column: SQLWrapper): SQL {
+export function canonicalSourceUrlSql(column: SQLWrapper): SQL {
   const withoutFragment = sql`regexp_replace(btrim(${column}), '#.*$', '')`;
   const authority = sql`lower(regexp_replace(${withoutFragment}, '^([^:]+://[^/?#]+).*$', '\\1'))`;
-  const normalizedAuthority = sql`regexp_replace(regexp_replace(${authority}, '^https://(.+):443$', 'https://\\1'), '^http://(.+):80$', 'http://\\1')`;
+  const normalizedAuthority = sql`regexp_replace(regexp_replace(${authority}, '^https://(.+):0*443$', 'https://\\1'), '^http://(.+):0*80$', 'http://\\1')`;
   const tail = sql`regexp_replace(${withoutFragment}, '^[^:]+://[^/?#]+', '')`;
   const path = sql`regexp_replace(split_part(${tail}, '?', 1), '/+$', '')`;
-  const query = sql`case when strpos(${tail}, '?') = 0 then '' else substring(${tail} from strpos(${tail}, '?')) end`;
+  const query = sql`case when strpos(${tail}, '?') = 0 or ${tail} ~ '\\?$' then '' else substring(${tail} from strpos(${tail}, '?')) end`;
   return sql`(${normalizedAuthority} || ${path} || ${query})`;
 }
 
 export function normalizeSourceUrl(input: string): string {
   const url = new URL(input.trim());
+  if (url.protocol !== "https:" || url.username || url.password) {
+    throw new Error("canonical source URL requires HTTPS without credentials");
+  }
   url.hash = "";
   const path = url.pathname.replace(/\/+$/, "");
   return `${url.protocol}//${url.host}${path}${url.search}`;
@@ -125,7 +128,7 @@ export const sources = pgTable(
   },
   (table) => [
     uniqueIndex("sources_active_normalized_url_uidx")
-      .on(normalizedSourceUrlIdentity(table.url))
+      .on(table.url)
       .where(sql`${table.archivedAt} is null`),
     index("sources_lease_eligibility_idx").on(
       table.runtime,
@@ -142,6 +145,10 @@ export const sources = pgTable(
     check(
       "sources_consecutive_budget_failures_nonnegative",
       sql`${table.consecutiveBudgetFailures} >= 0`,
+    ),
+    check(
+      "sources_url_canonical",
+      sql`${table.url} = ${canonicalSourceUrlSql(table.url)} and ${table.url} ~ '^https://(\\[[0-9a-f:.]+\\]|[a-z0-9.-]+)(:0|:[1-9][0-9]*)?(/[^?#]*)?(\\?[^#]+)?$' and strpos(split_part(regexp_replace(${table.url}, '^[^:]+://[^/?#]+', ''), '?', 1), chr(92)) = 0 and lower(split_part(regexp_replace(${table.url}, '^[^:]+://[^/?#]+', ''), '?', 1)) !~ '(^|/)(\\.|%2e){1,2}(/|$)'`,
     ),
   ],
 );
@@ -340,12 +347,17 @@ export const notificationOutbox = pgTable(
     attempts: integer("attempts").notNull().default(0),
     nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
     lockedUntil: timestamp("locked_until", { withTimezone: true }),
+    claimToken: uuid("claim_token"),
     lastError: text("last_error"),
     ...timestamps,
   },
   (table) => [
     index("notification_outbox_claim_idx").on(table.status, table.nextAttemptAt, table.lockedUntil),
     check("notification_outbox_attempts_nonnegative", sql`${table.attempts} >= 0`),
+    check(
+      "notification_outbox_claim_state",
+      sql`(${table.status} = 'sending' and ${table.claimToken} is not null and ${table.lockedUntil} is not null) or (${table.status} <> 'sending' and ${table.claimToken} is null)`,
+    ),
   ],
 );
 
