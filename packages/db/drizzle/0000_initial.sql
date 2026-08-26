@@ -185,7 +185,8 @@ CREATE TABLE "sources" (
 	"archived_at" timestamp with time zone,
 	CONSTRAINT "sources_last_job_count_nonnegative" CHECK ("sources"."last_job_count" is null or "sources"."last_job_count" >= 0),
 	CONSTRAINT "sources_consecutive_failures_nonnegative" CHECK ("sources"."consecutive_failures" >= 0),
-	CONSTRAINT "sources_consecutive_budget_failures_nonnegative" CHECK ("sources"."consecutive_budget_failures" >= 0)
+	CONSTRAINT "sources_consecutive_budget_failures_nonnegative" CHECK ("sources"."consecutive_budget_failures" >= 0),
+	CONSTRAINT "sources_url_canonical" CHECK ("sources"."url" = (regexp_replace(regexp_replace(lower(regexp_replace(regexp_replace(btrim("sources"."url"), '#.*$', ''), '^([^:]+://[^/?#]+).*$', '\1')), '^https://(.+):0*443$', 'https://\1'), '^http://(.+):0*80$', 'http://\1') || regexp_replace(split_part(regexp_replace(regexp_replace(btrim("sources"."url"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?', 1), '/+$', '') || case when strpos(regexp_replace(regexp_replace(btrim("sources"."url"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?') = 0 or regexp_replace(regexp_replace(btrim("sources"."url"), '#.*$', ''), '^[^:]+://[^/?#]+', '') ~ '\?$' then '' else substring(regexp_replace(regexp_replace(btrim("sources"."url"), '#.*$', ''), '^[^:]+://[^/?#]+', '') from strpos(regexp_replace(regexp_replace(btrim("sources"."url"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?')) end) and "sources"."url" ~ '^https://(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(:0|:[1-9][0-9]*)?(/[^?#]*)?(\?[^#]+)?$' and strpos(split_part(regexp_replace("sources"."url", '^[^:]+://[^/?#]+', ''), '?', 1), chr(92)) = 0 and lower(split_part(regexp_replace("sources"."url", '^[^:]+://[^/?#]+', ''), '?', 1)) !~ '(^|/)(\.|%2e){1,2}(/|$)')
 );
 --> statement-breakpoint
 ALTER TABLE "job_events" ADD CONSTRAINT "job_events_scan_run_id_scan_runs_id_fk" FOREIGN KEY ("scan_run_id") REFERENCES "public"."scan_runs"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint

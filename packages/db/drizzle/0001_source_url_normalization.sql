@@ -1,3 +1,5 @@
+ALTER TABLE "sources" DROP CONSTRAINT IF EXISTS "sources_url_canonical";
+--> statement-breakpoint
 CREATE FUNCTION "normalize_source_url"("input" text)
 RETURNS text
 LANGUAGE plpgsql
