@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@job-monitor/core": "workspace:*",
+    "cheerio": "1.2.0",
     "entities": "8.0.0",
     "undici": "7.29.0"
   }

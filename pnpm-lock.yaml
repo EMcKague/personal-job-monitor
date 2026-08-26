@@ -38,6 +38,9 @@ importers:
       '@job-monitor/core':
         specifier: workspace:*
         version: link:../core
+      cheerio:
+        specifier: 1.2.0
+        version: 1.2.0
       entities:
         specifier: 8.0.0
         version: 8.0.0
