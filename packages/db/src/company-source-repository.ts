@@ -1,0 +1,249 @@
+import { and, eq, inArray, isNull, lte, or, sql, type SQL } from "drizzle-orm";
+import type { Database } from "./client";
+import {
+  companies,
+  sources,
+  type Company,
+  type CompanyKind,
+  type Source,
+  type SourceRuntime,
+  type SourceStatus,
+} from "./schema";
+
+export type CreateSourceInput = {
+  companyId: string;
+  name: string;
+  url: string;
+  adapterType: string;
+  runtime: SourceRuntime;
+  detectedAdapterType?: string;
+  detectedRuntime?: SourceRuntime;
+  adapterConfig?: Record<string, unknown>;
+  adapterVersion?: string | null;
+  classificationDiagnostics?: unknown[];
+  adapterOverrideType?: string | null;
+  runtimeOverride?: SourceRuntime | null;
+  status?: SourceStatus;
+  active?: boolean;
+};
+
+export type UpdateSourceInput = Partial<
+  Pick<
+    Source,
+    | "name"
+    | "url"
+    | "detectedAdapterType"
+    | "detectedRuntime"
+    | "adapterType"
+    | "adapterConfig"
+    | "adapterVersion"
+    | "runtime"
+    | "classificationDiagnostics"
+    | "adapterOverrideType"
+    | "runtimeOverride"
+    | "status"
+    | "active"
+    | "lastAttemptedAt"
+    | "lastSucceededAt"
+    | "lastMatchAt"
+    | "lastJobCount"
+    | "consecutiveFailures"
+    | "consecutiveBudgetFailures"
+    | "leaseOwner"
+    | "leaseExpiresAt"
+  >
+>;
+
+export type SourceFilters = {
+  companyId?: string;
+  runtime?: SourceRuntime;
+  status?: SourceStatus;
+  active?: boolean;
+  archived?: boolean;
+};
+
+export type SourceWithCompany = Source & { company: Company };
+
+export type LeaseSourcesInput = {
+  runtime: SourceRuntime;
+  scanRunId: string;
+  limit: number;
+  now: Date;
+  leaseMs: number;
+};
+
+function normalizedCompanyName(name: string): string {
+  return name.trim().replace(/\s+/g, " ");
+}
+
+function normalizedSourceUrl(input: string): string {
+  const url = new URL(input.trim());
+  url.hash = "";
+  if (url.pathname !== "/") url.pathname = url.pathname.replace(/\/+$/, "");
+  const normalized = url.toString();
+  return normalized.endsWith("/") ? normalized.slice(0, -1) : normalized;
+}
+
+export async function createCompany(
+  db: Database,
+  input: { name: string; kind: CompanyKind; notes?: string | null },
+): Promise<Company> {
+  const name = normalizedCompanyName(input.name);
+  const [created] = await db
+    .insert(companies)
+    .values({ name, kind: input.kind, notes: input.notes ?? null })
+    .onConflictDoNothing()
+    .returning();
+  if (created) return created;
+
+  const [existing] = await db
+    .select()
+    .from(companies)
+    .where(
+      and(
+        isNull(companies.archivedAt),
+        sql`lower(regexp_replace(btrim(${companies.name}), '\\s+', ' ', 'g')) = lower(${name})`,
+      ),
+    )
+    .limit(1);
+  if (!existing) throw new Error(`company identity conflict could not be reloaded: ${name}`);
+  return existing;
+}
+
+export async function createSource(db: Database, input: CreateSourceInput): Promise<Source> {
+  const url = normalizedSourceUrl(input.url);
+  const [created] = await db
+    .insert(sources)
+    .values({
+      companyId: input.companyId,
+      name: input.name.trim(),
+      url,
+      detectedAdapterType: input.detectedAdapterType ?? input.adapterType,
+      detectedRuntime: input.detectedRuntime ?? input.runtime,
+      adapterType: input.adapterType,
+      adapterConfig: input.adapterConfig ?? {},
+      adapterVersion: input.adapterVersion ?? null,
+      runtime: input.runtime,
+      classificationDiagnostics: input.classificationDiagnostics ?? [],
+      adapterOverrideType: input.adapterOverrideType ?? null,
+      runtimeOverride: input.runtimeOverride ?? null,
+      status: input.status ?? "healthy",
+      active: input.active ?? true,
+    })
+    .onConflictDoNothing()
+    .returning();
+  if (created) return created;
+
+  const [existing] = await db
+    .select()
+    .from(sources)
+    .where(
+      and(
+        isNull(sources.archivedAt),
+        sql`(lower(regexp_replace(regexp_replace(btrim(${sources.url}), '/+$', ''), '^([^:]+://[^/]+).*$', '\\1')) || regexp_replace(regexp_replace(btrim(${sources.url}), '/+$', ''), '^[^:]+://[^/]+', '')) = ${url}`,
+      ),
+    )
+    .limit(1);
+  if (!existing) throw new Error(`source identity conflict could not be reloaded: ${url}`);
+  return existing;
+}
+
+export async function updateSource(
+  db: Database,
+  id: string,
+  patch: UpdateSourceInput,
+): Promise<Source> {
+  const values = {
+    ...patch,
+    ...(patch.url === undefined ? {} : { url: normalizedSourceUrl(patch.url) }),
+    updatedAt: new Date(),
+  };
+  const [updated] = await db.update(sources).set(values).where(eq(sources.id, id)).returning();
+  if (!updated) throw new Error(`source not found: ${id}`);
+  return updated;
+}
+
+export async function archiveSource(db: Database, id: string, at: Date): Promise<void> {
+  const [archived] = await db
+    .update(sources)
+    .set({ active: false, archivedAt: at, leaseOwner: null, leaseExpiresAt: null, updatedAt: at })
+    .where(eq(sources.id, id))
+    .returning({ id: sources.id });
+  if (!archived) throw new Error(`source not found: ${id}`);
+}
+
+export async function listSources(
+  db: Database,
+  filters: SourceFilters = {},
+): Promise<SourceWithCompany[]> {
+  const conditions: SQL[] = [];
+  if (filters.companyId !== undefined) conditions.push(eq(sources.companyId, filters.companyId));
+  if (filters.runtime !== undefined) conditions.push(eq(sources.runtime, filters.runtime));
+  if (filters.status !== undefined) conditions.push(eq(sources.status, filters.status));
+  if (filters.active !== undefined) conditions.push(eq(sources.active, filters.active));
+  if (filters.archived !== undefined) {
+    conditions.push(
+      filters.archived ? sql`${sources.archivedAt} is not null` : isNull(sources.archivedAt),
+    );
+  }
+  const rows = await db
+    .select({ source: sources, company: companies })
+    .from(sources)
+    .innerJoin(companies, eq(sources.companyId, companies.id))
+    .where(conditions.length === 0 ? undefined : and(...conditions));
+  return rows.map(({ source, company }) => ({ ...source, company }));
+}
+
+export async function leaseSources(
+  db: Database,
+  input: LeaseSourcesInput,
+): Promise<SourceWithCompany[]> {
+  if (input.limit <= 0 || input.leaseMs <= 0) return [];
+  return db.transaction(async (tx) => {
+    const selected = await tx
+      .select({ id: sources.id })
+      .from(sources)
+      .where(
+        and(
+          eq(sources.runtime, input.runtime),
+          eq(sources.active, true),
+          isNull(sources.archivedAt),
+          inArray(sources.status, ["healthy", "warning", "failing"]),
+          or(isNull(sources.leaseExpiresAt), lte(sources.leaseExpiresAt, input.now)),
+        ),
+      )
+      .orderBy(sources.createdAt, sources.id)
+      .limit(input.limit)
+      .for("update", { skipLocked: true });
+    if (selected.length === 0) return [];
+
+    const ids = selected.map(({ id }) => id);
+    await tx
+      .update(sources)
+      .set({
+        leaseOwner: input.scanRunId,
+        leaseExpiresAt: new Date(input.now.getTime() + input.leaseMs),
+        updatedAt: input.now,
+      })
+      .where(inArray(sources.id, ids));
+    const rows = await tx
+      .select({ source: sources, company: companies })
+      .from(sources)
+      .innerJoin(companies, eq(sources.companyId, companies.id))
+      .where(inArray(sources.id, ids));
+    return rows.map(({ source, company }) => ({ ...source, company }));
+  });
+}
+
+export async function releaseSourceLease(
+  db: Database,
+  sourceId: string,
+  owner: string,
+): Promise<void> {
+  const [released] = await db
+    .update(sources)
+    .set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
+    .where(and(eq(sources.id, sourceId), eq(sources.leaseOwner, owner)))
+    .returning({ id: sources.id });
+  if (!released) throw new Error(`source lease not found for owner: ${sourceId}`);
+}

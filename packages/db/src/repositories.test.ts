@@ -1,0 +1,456 @@
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { companies, jobs, notificationOutbox, notifications, sources } from "./schema";
+import {
+  archiveSource,
+  createCompany,
+  createSource,
+  leaseSources,
+  listSources,
+  releaseSourceLease,
+  updateSource,
+} from "./company-source-repository";
+import { completeScanRun, createScanRun, recordSourceScan } from "./scan-repository";
+import {
+  claimOutbox,
+  enqueueOutbox,
+  markOutboxDelivered,
+  markOutboxFailed,
+} from "./notification-repository";
+import { applyMigrations, testDb, truncateAll } from "../../../scripts/test-database";
+import { createDatabase } from "./client";
+
+const noon = new Date("2026-08-26T12:00:00Z");
+
+beforeAll(applyMigrations);
+beforeEach(truncateAll);
+afterAll(() => testDb.close());
+
+async function createActiveSource(name = "Canopy", runtime = "vercel" as const) {
+  const company = await createCompany(testDb, { name, kind: "standard" });
+  const source = await createSource(testDb, {
+    companyId: company.id,
+    name: `${name} jobs`,
+    url: `https://example.com/${name.toLowerCase()}/jobs`,
+    adapterType: "static-html",
+    runtime,
+  });
+  return { company, source };
+}
+
+function createPeerDatabase() {
+  const url = process.env.TEST_DATABASE_URL;
+  if (!url) throw new Error("TEST_DATABASE_URL is required");
+  return createDatabase(url);
+}
+
+describe("company and source repository", () => {
+  it("archives a source without deleting its company or source history", async () => {
+    const { company, source } = await createActiveSource("Podium");
+
+    await archiveSource(testDb, source.id, noon);
+
+    const [storedSource] = await testDb.select().from(sources);
+    const [storedCompany] = await testDb.select().from(companies);
+    expect(storedSource?.archivedAt).toEqual(noon);
+    expect(storedSource?.active).toBe(false);
+    expect(storedCompany?.id).toBe(company.id);
+    expect(storedCompany?.archivedAt).toBeNull();
+  });
+
+  it("uses normalized active company names as idempotent identity", async () => {
+    const first = await createCompany(testDb, { name: "  Acme   Health ", kind: "standard" });
+    const second = await createCompany(testDb, { name: "acme health", kind: "standard" });
+
+    expect(second.id).toBe(first.id);
+    expect(await testDb.select().from(companies)).toHaveLength(1);
+  });
+
+  it("permits reuse of a company name after the historical row is archived", async () => {
+    const first = await createCompany(testDb, { name: "Acme", kind: "standard" });
+    await testDb.update(companies).set({ archivedAt: noon }).where(eq(companies.id, first.id));
+
+    const second = await createCompany(testDb, { name: " ACME ", kind: "goal" });
+
+    expect(second.id).not.toBe(first.id);
+    expect(await testDb.select().from(companies)).toHaveLength(2);
+  });
+
+  it("uses normalized active source URLs as idempotent identity", async () => {
+    const company = await createCompany(testDb, { name: "Podium", kind: "standard" });
+    const first = await createSource(testDb, {
+      companyId: company.id,
+      name: "Podium jobs",
+      url: "https://EXAMPLE.com/jobs/",
+      adapterType: "greenhouse",
+      runtime: "vercel",
+    });
+    const second = await createSource(testDb, {
+      companyId: company.id,
+      name: "Ignored duplicate",
+      url: "https://example.com/jobs",
+      adapterType: "greenhouse",
+      runtime: "vercel",
+    });
+
+    expect(second.id).toBe(first.id);
+    expect(await testDb.select().from(sources)).toHaveLength(1);
+  });
+
+  it("preserves case-sensitive URL paths in source identity", async () => {
+    const company = await createCompany(testDb, { name: "Path Case", kind: "standard" });
+    const input = {
+      companyId: company.id,
+      name: "Path Case jobs",
+      adapterType: "static-html",
+      runtime: "vercel" as const,
+    };
+
+    const first = await createSource(testDb, { ...input, url: "https://example.com/Jobs" });
+    const second = await createSource(testDb, { ...input, url: "https://example.com/jobs" });
+
+    expect(second.id).not.toBe(first.id);
+    expect(await testDb.select().from(sources)).toHaveLength(2);
+  });
+
+  it("resolves concurrent source onboarding to one active URL identity", async () => {
+    const company = await createCompany(testDb, { name: "Concurrent", kind: "standard" });
+    const peer = createPeerDatabase();
+    const input = {
+      companyId: company.id,
+      name: "Concurrent jobs",
+      url: "https://example.com/concurrent/jobs",
+      adapterType: "static-html",
+      runtime: "vercel" as const,
+    };
+    try {
+      const [first, second] = await Promise.all([
+        createSource(testDb, input),
+        createSource(peer, { ...input, url: "https://EXAMPLE.com/concurrent/jobs/" }),
+      ]);
+      expect(second.id).toBe(first.id);
+      expect(await testDb.select().from(sources)).toHaveLength(1);
+    } finally {
+      await peer.close();
+    }
+  });
+
+  it("initializes detection and effective classification together", async () => {
+    const { source } = await createActiveSource();
+
+    expect(source.detectedAdapterType).toBe("static-html");
+    expect(source.adapterType).toBe("static-html");
+    expect(source.detectedRuntime).toBe("vercel");
+    expect(source.runtime).toBe("vercel");
+  });
+
+  it("throws when updating or archiving an unknown source", async () => {
+    const id = randomUUID();
+
+    await expect(updateSource(testDb, id, { status: "paused" })).rejects.toThrow(id);
+    await expect(archiveSource(testDb, id, noon)).rejects.toThrow(id);
+  });
+
+  it("lists sources with their company and applies active filters", async () => {
+    const { source } = await createActiveSource();
+    await updateSource(testDb, source.id, { status: "warning" });
+
+    const listed = await listSources(testDb, {
+      runtime: "vercel",
+      status: "warning",
+      active: true,
+    });
+
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.company.name).toBe("Canopy");
+  });
+});
+
+describe("source leases", () => {
+  it("leases one eligible active source only once", async () => {
+    await createActiveSource();
+
+    const first = await leaseSources(testDb, {
+      runtime: "vercel",
+      scanRunId: randomUUID(),
+      limit: 10,
+      now: noon,
+      leaseMs: 300_000,
+    });
+    const second = await leaseSources(testDb, {
+      runtime: "vercel",
+      scanRunId: randomUUID(),
+      limit: 10,
+      now: new Date(noon.getTime() + 1_000),
+      leaseMs: 300_000,
+    });
+
+    expect(first).toHaveLength(1);
+    expect(second).toHaveLength(0);
+  });
+
+  it("atomically leases with two concurrent database clients", async () => {
+    await createActiveSource();
+    const peer = createPeerDatabase();
+    try {
+      const results = await Promise.all([
+        leaseSources(testDb, {
+          runtime: "vercel",
+          scanRunId: randomUUID(),
+          limit: 1,
+          now: noon,
+          leaseMs: 300_000,
+        }),
+        leaseSources(peer, {
+          runtime: "vercel",
+          scanRunId: randomUUID(),
+          limit: 1,
+          now: noon,
+          leaseMs: 300_000,
+        }),
+      ]);
+      expect(results.flat()).toHaveLength(1);
+    } finally {
+      await peer.close();
+    }
+  });
+
+  it.each(["paused", "unsupported", "policy_blocked", "cost_blocked"] as const)(
+    "does not lease a %s source",
+    async (status) => {
+      const { source } = await createActiveSource(status);
+      await updateSource(testDb, source.id, { status });
+
+      const leased = await leaseSources(testDb, {
+        runtime: "vercel",
+        scanRunId: randomUUID(),
+        limit: 10,
+        now: noon,
+        leaseMs: 300_000,
+      });
+
+      expect(leased).toHaveLength(0);
+    },
+  );
+
+  it("releases a lease only for its current owner and throws for unknown sources", async () => {
+    const { source } = await createActiveSource();
+    const owner = randomUUID();
+    await leaseSources(testDb, {
+      runtime: "vercel",
+      scanRunId: owner,
+      limit: 1,
+      now: noon,
+      leaseMs: 1,
+    });
+
+    await expect(releaseSourceLease(testDb, source.id, "someone-else")).rejects.toThrow(source.id);
+    await releaseSourceLease(testDb, source.id, owner);
+    await expect(releaseSourceLease(testDb, randomUUID(), owner)).rejects.toThrow();
+  });
+});
+
+describe("scan repository", () => {
+  it("creates one scan run for an idempotency key and completes it", async () => {
+    const input = {
+      idempotencyKey: "vercel:2026-08-26:12:00",
+      runtime: "vercel" as const,
+      trigger: "schedule" as const,
+      slot: "12:00",
+      localDate: "2026-08-26",
+      startedAt: noon,
+      expectedSources: 1,
+    };
+    const first = await createScanRun(testDb, input);
+    const second = await createScanRun(testDb, input);
+    const completed = await completeScanRun(testDb, {
+      id: first.run.id,
+      status: "complete",
+      finishedAt: new Date(noon.getTime() + 1_000),
+      completedSources: 1,
+      summary: { discovered: 2 },
+    });
+
+    expect(first.created).toBe(true);
+    expect(second).toEqual({ created: false, run: first.run });
+    expect(completed.status).toBe("complete");
+    expect(completed.completedSources).toBe(1);
+  });
+
+  it("records one source scan per run and throws completing an unknown run", async () => {
+    const { source } = await createActiveSource();
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "manual:one",
+      runtime: "vercel",
+      trigger: "manual",
+      startedAt: noon,
+      expectedSources: 1,
+    });
+    const input = {
+      scanRunId: run.id,
+      sourceId: source.id,
+      adapterType: "static-html",
+      startedAt: noon,
+      finishedAt: new Date(noon.getTime() + 250),
+      durationMs: 250,
+      observedCount: 3,
+      complete: true,
+      status: "healthy" as const,
+      diagnostics: [],
+    };
+
+    const first = await recordSourceScan(testDb, input);
+    const second = await recordSourceScan(testDb, input);
+
+    expect(second.id).toBe(first.id);
+    await expect(
+      completeScanRun(testDb, {
+        id: randomUUID(),
+        status: "failed",
+        finishedAt: noon,
+        completedSources: 0,
+        summary: {},
+      }),
+    ).rejects.toThrow();
+  });
+});
+
+describe("database constraints", () => {
+  it("stores excluded jobs whose classifier has no title family", async () => {
+    const { company, source } = await createActiveSource();
+
+    const [stored] = await testDb
+      .insert(jobs)
+      .values({
+        sourceId: source.id,
+        companyId: company.id,
+        canonicalUrl: "https://example.com/job/excluded",
+        title: "Engineering Manager",
+        titleFamily: null,
+        matchCategory: "excluded",
+        remoteStatus: "unknown",
+        contentHash: "excluded-hash",
+      })
+      .returning();
+
+    expect(stored?.titleFamily).toBeNull();
+  });
+
+  it("rejects negative and reversed job compensation ranges", async () => {
+    const { company, source } = await createActiveSource();
+    const base = {
+      sourceId: source.id,
+      companyId: company.id,
+      canonicalUrl: "https://example.com/job/1",
+      title: "Engineer",
+      titleFamily: "software_engineer",
+      matchCategory: "apply_now" as const,
+      remoteStatus: "remote" as const,
+      contentHash: "hash",
+    };
+
+    await expect(testDb.insert(jobs).values({ ...base, compensationMin: -1 })).rejects.toThrow();
+    await expect(
+      testDb.insert(jobs).values({ ...base, compensationMin: 2, compensationMax: 1 }),
+    ).rejects.toThrow();
+  });
+});
+
+describe("notification outbox", () => {
+  it("enqueues idempotently and atomically claims eligible records", async () => {
+    const input = {
+      type: "immediate" as const,
+      idempotencyKey: "immediate:job-1",
+      payload: { jobId: "1" },
+      now: noon,
+    };
+    const first = await enqueueOutbox(testDb, input);
+    const second = await enqueueOutbox(testDb, input);
+
+    const claimed = await claimOutbox(testDb, noon, 10);
+    const claimedAgain = await claimOutbox(testDb, noon, 10);
+
+    expect(second).toEqual({ created: false, id: first.id });
+    expect(claimed).toHaveLength(1);
+    expect(claimed[0]?.status).toBe("sending");
+    expect(claimedAgain).toHaveLength(0);
+  });
+
+  it("atomically claims with two clients and reclaims an expired worker lock", async () => {
+    await enqueueOutbox(testDb, {
+      type: "immediate",
+      idempotencyKey: "concurrent-claim",
+      payload: {},
+      now: noon,
+    });
+    const peer = createPeerDatabase();
+    try {
+      const concurrent = await Promise.all([
+        claimOutbox(testDb, noon, 1),
+        claimOutbox(peer, noon, 1),
+      ]);
+      expect(concurrent.flat()).toHaveLength(1);
+
+      const reclaimed = await claimOutbox(peer, new Date(noon.getTime() + 300_001), 1);
+      expect(reclaimed).toHaveLength(1);
+      expect(reclaimed[0]?.status).toBe("sending");
+    } finally {
+      await peer.close();
+    }
+  });
+
+  it("marks delivery and failure outcomes and throws for unknown outbox IDs", async () => {
+    const delivered = await enqueueOutbox(testDb, {
+      type: "digest",
+      idempotencyKey: "digest:1",
+      payload: {},
+      now: noon,
+    });
+    const failed = await enqueueOutbox(testDb, {
+      type: "digest",
+      idempotencyKey: "digest:2",
+      payload: {},
+      now: noon,
+    });
+
+    await markOutboxDelivered(testDb, { id: delivered.id, deliveredAt: noon });
+    await markOutboxFailed(testDb, {
+      id: failed.id,
+      failedAt: noon,
+      nextAttemptAt: new Date(noon.getTime() + 60_000),
+      error: "temporary",
+      terminal: false,
+    });
+
+    const rows = await testDb.select().from(notificationOutbox);
+    expect(rows.find((row) => row.id === delivered.id)?.status).toBe("delivered");
+    expect(rows.find((row) => row.id === failed.id)).toMatchObject({
+      status: "pending",
+      attempts: 1,
+      lastError: "temporary",
+    });
+    await expect(
+      markOutboxDelivered(testDb, { id: randomUUID(), deliveredAt: noon }),
+    ).rejects.toThrow();
+  });
+
+  it("retains one notification per outbox record", async () => {
+    const outbox = await enqueueOutbox(testDb, {
+      type: "immediate",
+      idempotencyKey: "notification:1",
+      payload: {},
+      now: noon,
+    });
+    const values = {
+      outboxId: outbox.id,
+      jobIds: [],
+      type: "immediate" as const,
+      recipient: "jobs@example.com",
+      status: "pending" as const,
+    };
+
+    await testDb.insert(notifications).values(values);
+    await expect(testDb.insert(notifications).values(values)).rejects.toThrow();
+  });
+});
