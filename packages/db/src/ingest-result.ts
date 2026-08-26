@@ -8,16 +8,19 @@ import {
   type NormalizedJob,
   type ScrapeResult,
 } from "@job-monitor/core";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { Database } from "./client";
 import type { SourceWithCompany } from "./company-source-repository";
 import {
   findJobByIdentity,
+  findFallbackJobByCanonicalUrl,
   insertJob,
   insertJobEvent,
   insertJobVersion,
   listActiveUnobservedJobs,
+  lockSourceForJobIngestion,
   markJobInactive,
+  promoteFallbackJob,
   updateObservedJob,
   type JobTransaction,
   type NewJobVersion,
@@ -114,6 +117,7 @@ export async function ingestScrapeResult(
       throw new Error(`scrape result source mismatch: ${result.sourceId}`);
     }
     const normalizedJobs = result.jobs.map(normalizeScrapedJob);
+    await lockSourceForJobIngestion(tx, input.source.id);
     const summary: IngestSummary = {
       discovered: 0,
       updated: 0,
@@ -132,6 +136,19 @@ export async function ingestScrapeResult(
         sourceJobId: normalized.sourceJobId,
         canonicalUrl: normalized.canonicalUrl,
       });
+
+      if (!stored && normalized.sourceJobId) {
+        const fallback = await findFallbackJobByCanonicalUrl(tx, {
+          sourceId: input.source.id,
+          canonicalUrl: normalized.canonicalUrl,
+        });
+        if (fallback) {
+          stored = await promoteFallbackJob(tx, {
+            jobId: fallback.id,
+            sourceJobId: normalized.sourceJobId,
+          });
+        }
+      }
 
       if (!stored) {
         const candidateId = randomUUID();
@@ -191,6 +208,7 @@ export async function ingestScrapeResult(
       const missing = await listActiveUnobservedJobs(tx, {
         sourceId: input.source.id,
         observedJobIds,
+        observedAt: input.observedAt,
       });
       for (const job of missing) {
         await markJobInactive(tx, { jobId: job.id, at: input.observedAt });
@@ -203,7 +221,10 @@ export async function ingestScrapeResult(
     if (discoveredMatch) {
       await tx
         .update(sources)
-        .set({ lastMatchAt: input.observedAt, updatedAt: input.observedAt })
+        .set({
+          lastMatchAt: sql`greatest(coalesce(${sources.lastMatchAt}, ${input.observedAt.toISOString()}::timestamptz), ${input.observedAt.toISOString()}::timestamptz)`,
+          updatedAt: sql`greatest(${sources.updatedAt}, ${input.observedAt.toISOString()}::timestamptz)`,
+        })
         .where(eq(sources.id, input.source.id));
     }
 

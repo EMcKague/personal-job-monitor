@@ -225,7 +225,7 @@ export const jobs = pgTable(
       .where(sql`${table.sourceJobId} is not null`),
     uniqueIndex("jobs_source_canonical_url_uidx")
       .on(table.sourceId, table.canonicalUrl)
-      .where(sql`${table.canonicalUrl} is not null`),
+      .where(sql`${table.sourceJobId} is null`),
     index("jobs_company_active_idx").on(table.companyId, table.active),
     check(
       "jobs_compensation_min_nonnegative",

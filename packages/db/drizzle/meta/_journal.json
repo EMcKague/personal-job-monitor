@@ -22,6 +22,13 @@
       "when": 1787780460713,
       "tag": "0002_source_url_compatibility_repair",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1787782449839,
+      "tag": "0003_job_identity_applicable_keys",
+      "breakpoints": true
     }
   ]
 }

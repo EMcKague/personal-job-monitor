@@ -272,6 +272,112 @@ describe("transactional scrape-result ingestion", () => {
     expect(await countRows(jobVersions)).toBe(1);
   });
 
+  it("keeps one stable-ID job when its canonical URL changes", async () => {
+    await ingestScrapeResult(testDb, firstInput);
+    const moved = await createInput(
+      firstInput.source,
+      softwareJob({ canonicalUrl: "https://jobs.example.com/software-123-new" }),
+    );
+
+    const summary = await ingestScrapeResult(testDb, moved);
+
+    expect(summary).toMatchObject({ discovered: 0, updated: 1 });
+    expect(await countRows(jobs)).toBe(1);
+    expect(await getOnlyJob()).toMatchObject({
+      sourceJobId: "software-123",
+      canonicalUrl: "https://jobs.example.com/software-123-new",
+    });
+  });
+
+  it("keeps distinct stable IDs that share a canonical URL, including concurrently", async () => {
+    const firstStableComplete = await createInput(
+      firstInput.source,
+      softwareJob({ sourceJobId: "stable-a", canonicalUrl: "https://jobs.example.com/shared" }),
+    );
+    const secondStableComplete = await createInput(
+      firstInput.source,
+      softwareJob({
+        sourceJobId: "stable-b",
+        canonicalUrl: "https://jobs.example.com/shared",
+        title: "Senior Web Developer",
+      }),
+    );
+    const firstStable = {
+      ...firstStableComplete,
+      result: { ...firstStableComplete.result, complete: false },
+    };
+    const secondStable = {
+      ...secondStableComplete,
+      result: { ...secondStableComplete.result, complete: false },
+    };
+    const peerDb = createPeerDatabase();
+    try {
+      const [first, second] = await Promise.all([
+        ingestScrapeResult(testDb, firstStable),
+        ingestScrapeResult(peerDb, secondStable),
+      ]);
+
+      expect(first.discovered + second.discovered).toBe(2);
+      expect(await countRows(jobs)).toBe(2);
+      expect(await countRows(jobVersions)).toBe(2);
+      expect(await countRows(jobEvents)).toBe(2);
+      expect(
+        (await testDb.select({ sourceJobId: jobs.sourceJobId }).from(jobs))
+          .map(({ sourceJobId }) => sourceJobId)
+          .sort(),
+      ).toEqual(["stable-a", "stable-b"]);
+    } finally {
+      await peerDb.close();
+    }
+  });
+
+  it("converges concurrent URL-fallback ingestion to one logical job", async () => {
+    const fallbackInput = await createInput(
+      firstInput.source,
+      softwareJob({ sourceJobId: null, canonicalUrl: "https://jobs.example.com/fallback" }),
+    );
+    const peerDb = createPeerDatabase();
+    try {
+      const [first, second] = await Promise.all([
+        ingestScrapeResult(testDb, fallbackInput),
+        ingestScrapeResult(peerDb, fallbackInput),
+      ]);
+
+      expect(first.discovered + second.discovered).toBe(1);
+      expect(await countRows(jobs)).toBe(1);
+      expect(await countRows(jobVersions)).toBe(1);
+      expect(await countRows(jobEvents)).toBe(1);
+      expect((await getOnlyJob()).sourceJobId).toBeNull();
+    } finally {
+      await peerDb.close();
+    }
+  });
+
+  it("promotes a URL-fallback row when a stable ID later appears without rediscovery", async () => {
+    const fallback = await createInput(
+      firstInput.source,
+      softwareJob({ sourceJobId: null, canonicalUrl: "https://jobs.example.com/promoted" }),
+    );
+    const first = await ingestScrapeResult(testDb, fallback);
+    const originalId = first.newApplyNowJobIds[0];
+    const stable = await createInput(
+      firstInput.source,
+      softwareJob({
+        sourceJobId: "promoted-123",
+        canonicalUrl: "https://jobs.example.com/promoted",
+      }),
+    );
+
+    const promoted = await ingestScrapeResult(testDb, stable);
+
+    expect(promoted).toMatchObject({ discovered: 0, updated: 0, reactivated: 0 });
+    expect(promoted.newApplyNowJobIds).toEqual([]);
+    expect(await countRows(jobs)).toBe(1);
+    expect(await countRows(jobVersions)).toBe(1);
+    expect(await countRows(jobEvents)).toBe(1);
+    expect(await getOnlyJob()).toMatchObject({ id: originalId, sourceJobId: "promoted-123" });
+  });
+
   it("reactivates a returning job without treating it as newly discovered", async () => {
     await ingestScrapeResult(testDb, firstInput);
     await ingestScrapeResult(
@@ -316,6 +422,40 @@ describe("transactional scrape-result ingestion", () => {
 
     expect(summary.inactivated).toBe(0);
     expect((await getOnlyJob()).active).toBe(true);
+  });
+
+  it("keeps observation, match, and active lifecycle state monotonic for stale results", async () => {
+    const latestAt = new Date("2026-08-26T14:00:00Z");
+    await ingestScrapeResult(testDb, { ...firstInput, observedAt: latestAt });
+    const staleAt = new Date("2026-08-26T13:00:00Z");
+    const stale = await createInput(
+      firstInput.source,
+      softwareJob(),
+      softwareJob({
+        sourceJobId: "stale-new-match",
+        canonicalUrl: "https://jobs.example.com/stale-new-match",
+      }),
+    );
+
+    await ingestScrapeResult(testDb, { ...stale, observedAt: staleAt });
+
+    const [original] = await testDb.select().from(jobs).where(eq(jobs.sourceJobId, "software-123"));
+    const [source] = await testDb
+      .select()
+      .from(sources)
+      .where(eq(sources.id, firstInput.source.id));
+    expect(original?.lastSeenAt).toEqual(latestAt);
+    expect(source?.lastMatchAt).toEqual(latestAt);
+
+    const staleEmpty = await createEmptyInput(firstInput.source, {
+      complete: true,
+      emptyResultConfirmed: true,
+    });
+    const reconciled = await ingestScrapeResult(testDb, { ...staleEmpty, observedAt: staleAt });
+    expect(reconciled.inactivated).toBe(1);
+    expect(
+      (await testDb.select().from(jobs).where(eq(jobs.sourceJobId, "software-123")))[0]?.active,
+    ).toBe(true);
   });
 
   it("persists excluded developer-adjacent jobs without reporting them as matches", async () => {
