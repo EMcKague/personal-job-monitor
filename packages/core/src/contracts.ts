@@ -3,6 +3,9 @@ import { z } from "zod";
 export const CompanyKindSchema = z.enum(["standard", "goal"]);
 export type CompanyKind = z.infer<typeof CompanyKindSchema>;
 
+export const QualificationConfidenceSchema = z.enum(["high", "medium", "low"]);
+export type QualificationConfidence = z.infer<typeof QualificationConfidenceSchema>;
+
 export const DiagnosticSchema = z.object({
   category: z.enum([
     "network_timeout",
