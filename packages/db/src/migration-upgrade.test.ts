@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,8 +21,32 @@ const historicalJournal = {
   ],
 };
 
+const historicalTwoEntryJournal = {
+  ...historicalJournal,
+  entries: [
+    ...historicalJournal.entries,
+    {
+      idx: 1,
+      version: "7",
+      when: 1787774299123,
+      tag: "0001_source_url_normalization",
+      breakpoints: true,
+    },
+  ],
+};
+
 const currentMigrationsFolder = fileURLToPath(new URL("../drizzle", import.meta.url));
+const historical3d567baFixtureFolder = fileURLToPath(
+  new URL("../test-fixtures/3d567ba", import.meta.url),
+);
 const databaseUrl = process.env.TEST_DATABASE_URL;
+
+type TwoEntryCollisionState = {
+  function_definition: string;
+  legacy_constraint: boolean;
+  migration_count: number;
+  rows: Array<{ id: string; name: string; url: string }>;
+};
 
 if (!databaseUrl) {
   throw new Error("TEST_DATABASE_URL is required for database tests");
@@ -31,7 +55,7 @@ if (!databaseUrl) {
 let adminDb: Database | undefined;
 let upgradeDb: Database | undefined;
 let upgradeDatabaseName: string | undefined;
-let historicalMigrationsFolder: string | undefined;
+const historicalMigrationsFolders: string[] = [];
 
 function urlForDatabase(name: string): string {
   const url = new URL(databaseUrl!);
@@ -39,16 +63,46 @@ function urlForDatabase(name: string): string {
   return url.toString();
 }
 
-async function createHistoricalMigrationFolder(): Promise<string> {
-  const folder = await mkdtemp(join(tmpdir(), "job-monitor-426d397-migrations-"));
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+async function createHistoricalMigrationFolder(state: "426d397" | "3d567ba"): Promise<string> {
+  const folder = await mkdtemp(join(tmpdir(), `job-monitor-${state}-migrations-`));
+  historicalMigrationsFolders.push(folder);
   await mkdir(join(folder, "meta"));
 
-  // 0000 is an immutable artifact from 426d397. Only the historical journal is
-  // reconstructed here so this test can apply that exact release state first.
-  await cp(join(currentMigrationsFolder, "0000_initial.sql"), join(folder, "0000_initial.sql"));
+  const currentInitialSql = await readFile(
+    join(currentMigrationsFolder, "0000_initial.sql"),
+    "utf8",
+  );
+  const historicalInitialSql =
+    state === "426d397" ? currentInitialSql.trimEnd() : currentInitialSql;
+  expect(sha256(historicalInitialSql)).toBe(
+    state === "426d397"
+      ? "4ca65de01b6966859247dc5d3234a5ce2f9cba740c671c5cb20d85e4a38298c5"
+      : "1ea581b7348bc7bc6535791627b40fc200f1f4bedb9cc25a3496c5029cc58920",
+  );
+  await writeFile(join(folder, "0000_initial.sql"), historicalInitialSql);
+
+  if (state === "3d567ba") {
+    const historicalNormalizationSql = await readFile(
+      join(historical3d567baFixtureFolder, "0001_source_url_normalization.sql"),
+      "utf8",
+    );
+    expect(sha256(historicalNormalizationSql)).toBe(
+      "f62b8b3f2b4367dbccc0c5e0f85fef006d47d187bac04cc6b226b17697e01e0e",
+    );
+    await writeFile(join(folder, "0001_source_url_normalization.sql"), historicalNormalizationSql);
+  }
+
   await writeFile(
     join(folder, "meta", "_journal.json"),
-    `${JSON.stringify(historicalJournal, null, 2)}\n`,
+    `${JSON.stringify(
+      state === "426d397" ? historicalJournal : historicalTwoEntryJournal,
+      null,
+      2,
+    )}\n`,
   );
 
   return folder;
@@ -59,10 +113,15 @@ async function createHistoricalDatabase(): Promise<Database> {
   adminDb = createDatabase(urlForDatabase("postgres"));
   await adminDb.$client.unsafe(`CREATE DATABASE "${upgradeDatabaseName}"`);
 
-  historicalMigrationsFolder = await createHistoricalMigrationFolder();
+  const historicalMigrationsFolder = await createHistoricalMigrationFolder("426d397");
   upgradeDb = createDatabase(urlForDatabase(upgradeDatabaseName));
   await applyDatabaseMigrations(upgradeDb, historicalMigrationsFolder);
   return upgradeDb;
+}
+
+async function advanceToHistoricalTwoEntryState(db: Database): Promise<void> {
+  const historicalMigrationsFolder = await createHistoricalMigrationFolder("3d567ba");
+  await applyDatabaseMigrations(db, historicalMigrationsFolder);
 }
 
 async function insertHistoricalSources(
@@ -99,10 +158,9 @@ afterEach(async () => {
   adminDb = undefined;
   upgradeDatabaseName = undefined;
 
-  if (historicalMigrationsFolder) {
+  for (const historicalMigrationsFolder of historicalMigrationsFolders.splice(0)) {
     await rm(historicalMigrationsFolder, { recursive: true, force: true });
   }
-  historicalMigrationsFolder = undefined;
 });
 
 describe("database migration upgrades", () => {
@@ -220,7 +278,7 @@ describe("database migration upgrades", () => {
     expect(upgradedState).toEqual({
       function_name: "normalize_source_url(text)",
       legacy_constraint: false,
-      migration_count: 2,
+      migration_count: 3,
       trigger_exists: true,
     });
 
@@ -243,7 +301,7 @@ describe("database migration upgrades", () => {
     const [{ migration_count: reappliedMigrationCount }] = await db.$client<
       { migration_count: number }[]
     >`select count(*)::integer as migration_count from drizzle.__drizzle_migrations`;
-    expect(reappliedMigrationCount).toBe(2);
+    expect(reappliedMigrationCount).toBe(3);
   });
 
   it("aborts without changing rows when legacy source URLs collide after normalization", async () => {
@@ -276,5 +334,116 @@ describe("database migration upgrades", () => {
       migration_count: 1,
       urls: historicalUrls.map(({ url }) => url).sort(),
     });
+  });
+
+  it("repairs legacy rows after the exact 3d567ba two-entry migration state", async () => {
+    const db = await createHistoricalDatabase();
+    const historicalUrls = [
+      {
+        label: "raw whitespace",
+        url: "https://example.com/two-entry/a b",
+        upgradedUrl: "https://example.com/two-entry/a%20b",
+      },
+      {
+        label: "malformed percent",
+        url: "https://example.com/two-entry/100%remote",
+        upgradedUrl: "https://example.com/two-entry/100%25remote",
+      },
+      {
+        label: "query backslash",
+        url: "https://example.com/two-entry/query?q=a\\b",
+        upgradedUrl: "https://example.com/two-entry/query?q=a%5Cb",
+      },
+    ] as const;
+    await insertHistoricalSources(db, historicalUrls);
+    await advanceToHistoricalTwoEntryState(db);
+
+    const [historicalState] = await db.$client<{ migration_count: number; urls: string[] }[]>`
+      select
+        (select count(*)::integer from drizzle.__drizzle_migrations) as migration_count,
+        (select array_agg(url order by url) from sources) as urls
+    `;
+    expect(historicalState?.migration_count).toBe(2);
+    expect(historicalState?.urls).toEqual(historicalUrls.map(({ url }) => url).sort());
+    await expect(
+      db.$client`select normalize_source_url('https://example.com/two-entry/a%20b')`,
+    ).rejects.toThrow(/source URL is not canonicalizable/);
+
+    await applyDatabaseMigrations(db, currentMigrationsFolder);
+
+    const [upgradedState] = await db.$client<{ migration_count: number }[]>`
+      select
+        (select count(*)::integer from drizzle.__drizzle_migrations) as migration_count
+    `;
+    expect(upgradedState?.migration_count).toBe(3);
+
+    const upgradedRows = await db.$client<{ label: string; normalized_url: string; url: string }[]>`
+      select name as label, url, normalize_source_url(url) as normalized_url
+      from sources
+      order by name
+    `;
+    expect(upgradedRows).toEqual(
+      historicalUrls
+        .map(({ label, upgradedUrl }) => ({
+          label,
+          normalized_url: upgradedUrl,
+          url: upgradedUrl,
+        }))
+        .sort((left, right) => left.label.localeCompare(right.label)),
+    );
+
+    await applyDatabaseMigrations(db, currentMigrationsFolder);
+    const [{ migration_count: reappliedMigrationCount }] = await db.$client<
+      { migration_count: number }[]
+    >`select count(*)::integer as migration_count from drizzle.__drizzle_migrations`;
+    expect(reappliedMigrationCount).toBe(3);
+  });
+
+  it("rolls back a 3d567ba repair collision without changing its journal, function, or rows", async () => {
+    const db = await createHistoricalDatabase();
+    const historicalUrls = [
+      { label: "raw whitespace", url: "https://example.com/two-entry-collision/a b" },
+      { label: "encoded whitespace", url: "https://example.com/two-entry-collision/a%20b" },
+    ] as const;
+    await insertHistoricalSources(db, historicalUrls);
+    await advanceToHistoricalTwoEntryState(db);
+
+    const [before] = await db.$client<TwoEntryCollisionState[]>`
+      select
+        pg_get_functiondef('normalize_source_url(text)'::regprocedure) as function_definition,
+        exists(
+          select 1
+          from pg_constraint
+          where conrelid = 'sources'::regclass
+            and conname = 'sources_url_canonical'
+        ) as legacy_constraint,
+        (select count(*)::integer from drizzle.__drizzle_migrations) as migration_count,
+        (
+          select json_agg(row_to_json(source_row) order by source_row.name)
+          from (select id, name, url from sources order by name) as source_row
+        ) as rows
+    `;
+    expect(before).toMatchObject({ legacy_constraint: false, migration_count: 2 });
+
+    await expect(applyDatabaseMigrations(db, currentMigrationsFolder)).rejects.toThrow(
+      /source URL normalization collision/,
+    );
+
+    const [after] = await db.$client<TwoEntryCollisionState[]>`
+      select
+        pg_get_functiondef('normalize_source_url(text)'::regprocedure) as function_definition,
+        exists(
+          select 1
+          from pg_constraint
+          where conrelid = 'sources'::regclass
+            and conname = 'sources_url_canonical'
+        ) as legacy_constraint,
+        (select count(*)::integer from drizzle.__drizzle_migrations) as migration_count,
+        (
+          select json_agg(row_to_json(source_row) order by source_row.name)
+          from (select id, name, url from sources order by name) as source_row
+        ) as rows
+    `;
+    expect(after).toEqual(before);
   });
 });

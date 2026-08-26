@@ -13,18 +13,16 @@ DECLARE
 	"authority_parts" text[];
 	"host" text;
 	"port_text" text;
+	"port_number" integer;
 	"tail" text;
 	"path" text;
-	"query" text;
-	"component" text;
-	"normalized_component" text;
-	"character" text;
-	"hex_bytes" text;
-	"component_number" integer;
-	"cursor" integer;
-	"hex_cursor" integer;
+	"query" text := '';
 BEGIN
-	IF "value" = '' THEN
+	IF "value" = ''
+		OR "value" ~ '[[:space:]]'
+		OR strpos("value", '%') > 0
+		OR strpos("value", chr(92)) > 0
+	THEN
 		RAISE EXCEPTION 'source URL is not canonicalizable'
 			USING ERRCODE = '22023';
 	END IF;
@@ -55,109 +53,42 @@ BEGIN
 	IF "port_text" IS NULL THEN
 		"authority" := "host";
 	ELSE
-		"port_text" := ltrim("port_text", '0');
-		IF "port_text" = '' THEN
-			"port_text" := '0';
+		BEGIN
+			"port_number" := "port_text"::integer;
+		EXCEPTION WHEN numeric_value_out_of_range THEN
+			RAISE EXCEPTION 'source URL port is invalid'
+				USING ERRCODE = '22023';
+		END;
+		IF "port_number" > 65535 THEN
+			RAISE EXCEPTION 'source URL port is invalid'
+				USING ERRCODE = '22023';
 		END IF;
 		"authority" := "host" || CASE
-			WHEN "port_text" = '443' THEN ''
-			ELSE ':' || "port_text"
+			WHEN "port_number" = 443 THEN ''
+			ELSE ':' || "port_number"::text
 		END;
 	END IF;
 
-	"tail" := regexp_replace("value", '^[^:]+://[^/?#]+', '');
+	"tail" := substring("value" from char_length("host") + char_length(coalesce(':' || "port_text", '')) + 9);
 	IF strpos("tail", '?') = 0 THEN
 		"path" := "tail";
 	ELSE
 		"path" := split_part("tail", '?', 1);
-		"query" := substring("tail" from strpos("tail", '?') + 1);
+		"query" := substring("tail" from strpos("tail", '?'));
+		IF "query" = '?' THEN
+			"query" := '';
+		END IF;
 	END IF;
 
-	IF strpos("path", chr(92)) > 0 THEN
-		RAISE EXCEPTION 'source URL path contains a backslash'
-			USING ERRCODE = '22023';
-	END IF;
-	IF lower("path") ~ '(^|/)(\.|%2e){1,2}(/|$)' THEN
+	IF lower("path") ~ '(^|/)(\.|\.\.)(/|$)' THEN
 		RAISE EXCEPTION 'source URL path contains a dot segment'
 			USING ERRCODE = '22023';
 	END IF;
 	"path" := regexp_replace("path", '/+$', '');
 
-	FOR "component_number" IN 1..2 LOOP
-		"component" := CASE WHEN "component_number" = 1 THEN "path" ELSE "query" END;
-		IF "component" IS NULL THEN
-			CONTINUE;
-		END IF;
-
-		"normalized_component" := '';
-		"cursor" := 1;
-		WHILE "cursor" <= char_length("component") LOOP
-			"character" := substring("component" from "cursor" for 1);
-			IF "character" = '%' THEN
-				IF "cursor" + 2 <= char_length("component")
-					AND substring("component" from "cursor" + 1 for 2) ~ '^[0-9A-Fa-f]{2}$'
-				THEN
-					"normalized_component" := "normalized_component"
-						|| substring("component" from "cursor" for 3);
-					"cursor" := "cursor" + 3;
-					CONTINUE;
-				END IF;
-				"normalized_component" := "normalized_component" || '%25';
-			ELSIF "component_number" = 2 AND "character" = chr(92) THEN
-				"normalized_component" := "normalized_component" || '%5C';
-			ELSIF "character" ~ '^[[:space:]]$' THEN
-				"hex_bytes" := upper(encode(convert_to("character", 'UTF8'), 'hex'));
-				"hex_cursor" := 1;
-				WHILE "hex_cursor" <= char_length("hex_bytes") LOOP
-					"normalized_component" := "normalized_component"
-						|| '%' || substring("hex_bytes" from "hex_cursor" for 2);
-					"hex_cursor" := "hex_cursor" + 2;
-				END LOOP;
-			ELSE
-				"normalized_component" := "normalized_component" || "character";
-			END IF;
-			"cursor" := "cursor" + 1;
-		END LOOP;
-
-		IF "component_number" = 1 THEN
-			"path" := "normalized_component";
-		ELSE
-			"query" := "normalized_component";
-		END IF;
-	END LOOP;
-
-	RETURN 'https://' || "authority" || "path" || CASE
-		WHEN "query" IS NULL OR "query" = '' THEN ''
-		ELSE '?' || "query"
-	END;
+	RETURN 'https://' || "authority" || "path" || "query";
 END;
 $$;
---> statement-breakpoint
-DO $$
-DECLARE
-	"collision_url" text;
-BEGIN
-	SELECT "normalized_url"
-	INTO "collision_url"
-	FROM (
-		SELECT normalize_source_url("url") AS "normalized_url"
-		FROM "sources"
-		WHERE "archived_at" IS NULL
-	) AS "normalized_sources"
-	GROUP BY "normalized_url"
-	HAVING count(*) > 1
-	LIMIT 1;
-
-	IF "collision_url" IS NOT NULL THEN
-		RAISE EXCEPTION 'source URL normalization collision: %', "collision_url"
-			USING ERRCODE = '23505';
-	END IF;
-END;
-$$;
---> statement-breakpoint
-UPDATE "sources"
-SET "url" = normalize_source_url("url")
-WHERE "url" IS DISTINCT FROM normalize_source_url("url");
 --> statement-breakpoint
 CREATE FUNCTION "normalize_source_url_trigger"()
 RETURNS trigger
