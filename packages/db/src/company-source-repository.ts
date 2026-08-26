@@ -2,7 +2,6 @@ import { and, eq, inArray, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import type { Database } from "./client";
 import {
   companies,
-  normalizeSourceUrl,
   sources,
   type Company,
   type CompanyKind,
@@ -104,13 +103,12 @@ export async function createCompany(
 }
 
 export async function createSource(db: Database, input: CreateSourceInput): Promise<Source> {
-  const url = normalizeSourceUrl(input.url);
   const [created] = await db
     .insert(sources)
     .values({
       companyId: input.companyId,
       name: input.name.trim(),
-      url,
+      url: input.url,
       detectedAdapterType: input.detectedAdapterType ?? input.adapterType,
       detectedRuntime: input.detectedRuntime ?? input.runtime,
       adapterType: input.adapterType,
@@ -130,9 +128,11 @@ export async function createSource(db: Database, input: CreateSourceInput): Prom
   const [existing] = await db
     .select()
     .from(sources)
-    .where(and(isNull(sources.archivedAt), eq(sources.url, url)))
+    .where(
+      and(isNull(sources.archivedAt), sql`${sources.url} = normalize_source_url(${input.url})`),
+    )
     .limit(1);
-  if (!existing) throw new Error(`source identity conflict could not be reloaded: ${url}`);
+  if (!existing) throw new Error(`source identity conflict could not be reloaded: ${input.url}`);
   return existing;
 }
 
@@ -141,11 +141,7 @@ export async function updateSource(
   id: string,
   patch: UpdateSourceInput,
 ): Promise<Source> {
-  const values = {
-    ...patch,
-    ...(patch.url === undefined ? {} : { url: normalizeSourceUrl(patch.url) }),
-    updatedAt: new Date(),
-  };
+  const values = { ...patch, updatedAt: new Date() };
   const [updated] = await db.update(sources).set(values).where(eq(sources.id, id)).returning();
   if (!updated) throw new Error(`source not found: ${id}`);
   return updated;

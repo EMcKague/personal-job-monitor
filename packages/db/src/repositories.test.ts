@@ -1,14 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import {
-  companies,
-  jobs,
-  normalizeSourceUrl,
-  notificationOutbox,
-  notifications,
-  sources,
-} from "./schema";
+import { companies, jobs, notificationOutbox, notifications, sources } from "./schema";
 import {
   archiveSource,
   createCompany,
@@ -39,7 +32,7 @@ async function createActiveSource(name = "Canopy", runtime = "vercel" as const) 
   const source = await createSource(testDb, {
     companyId: company.id,
     name: `${name} jobs`,
-    url: `https://example.com/${name.toLowerCase()}/jobs`,
+    url: `https://example.com/${name.toLowerCase().replace(/\s+/g, "-")}/jobs`,
     adapterType: "static-html",
     runtime,
   });
@@ -121,7 +114,7 @@ describe("company and source repository", () => {
     expect(await testDb.select().from(sources)).toHaveLength(2);
   });
 
-  it("rejects a default HTTPS port and uniquely stores the canonical URL", async () => {
+  it("normalizes a default HTTPS port and uniquely stores the canonical URL", async () => {
     const company = await createCompany(testDb, { name: "Default Port", kind: "standard" });
     const values = {
       companyId: company.id,
@@ -132,11 +125,11 @@ describe("company and source repository", () => {
       runtime: "vercel" as const,
     };
 
-    await expect(
-      testDb.insert(sources).values({ ...values, url: "https://example.com:443/jobs" }),
-    ).rejects.toThrow();
-
-    await testDb.insert(sources).values({ ...values, url: "https://example.com/jobs" });
+    const [stored] = await testDb
+      .insert(sources)
+      .values({ ...values, url: "https://example.com:443/jobs" })
+      .returning();
+    expect(stored?.url).toBe("https://example.com/jobs");
 
     await expect(
       testDb.insert(sources).values({ ...values, url: "https://example.com/jobs" }),
@@ -167,7 +160,6 @@ describe("company and source repository", () => {
 
   it.each([
     ["empty query marker", "https://example.com/jobs?", "https://example.com/jobs"],
-    ["dot-segment path", "https://example.com/a/../jobs", "https://example.com/jobs"],
     ["zero-padded default port", "https://example.com:0443/jobs", "https://example.com/jobs"],
     [
       "zero-padded nondefault port",
@@ -175,10 +167,9 @@ describe("company and source repository", () => {
       "https://example.com:444/jobs",
     ],
     ["default port", "https://example.com:443/jobs", "https://example.com/jobs"],
-    ["backslash path", "https://example.com\\jobs", "https://example.com/jobs"],
     ["query value slash", "https://example.com/jobs?next=/", "https://example.com/jobs?next=/"],
   ])(
-    "keeps repository and database canonical URL parity for %s",
+    "normalizes %s through the same repository and direct-write path",
     async (label, inputUrl, canonicalUrl) => {
       const company = await createCompany(testDb, { name: `Canonical ${label}`, kind: "standard" });
       const values = {
@@ -190,25 +181,88 @@ describe("company and source repository", () => {
         runtime: "vercel" as const,
       };
 
-      const source = await createSource(testDb, {
+      const [direct] = await testDb
+        .insert(sources)
+        .values({ ...values, url: inputUrl, archivedAt: noon })
+        .returning();
+      const repository = await createSource(testDb, {
         companyId: company.id,
         name: `${label} repository jobs`,
         url: inputUrl,
         adapterType: "static-html",
         runtime: "vercel",
       });
-      expect(normalizeSourceUrl(inputUrl)).toBe(canonicalUrl);
-      expect(source.url).toBe(canonicalUrl);
-      await expect(
-        testDb.insert(sources).values({ ...values, url: canonicalUrl, archivedAt: noon }),
-      ).resolves.toBeDefined();
-      if (inputUrl !== canonicalUrl) {
-        await expect(
-          testDb.insert(sources).values({ ...values, url: inputUrl, archivedAt: noon }),
-        ).rejects.toThrow();
-      }
+
+      expect(direct?.url).toBe(canonicalUrl);
+      expect(repository.url).toBe(canonicalUrl);
+      await expect(testDb.insert(sources).values({ ...values, url: inputUrl })).rejects.toThrow();
+      expect(
+        (await testDb.select().from(sources)).filter((row) => row.archivedAt === null),
+      ).toHaveLength(1);
     },
   );
+
+  it.each([
+    ["dot-segment path", "https://example.com/a/../jobs"],
+    ["backslash path", "https://example.com\\jobs"],
+    ["raw space", "https://example.com/a b"],
+    ["percent encoding", "https://example.com/a%20b"],
+    ["underscore host", "https://jobs_example.com/jobs"],
+  ])("rejects %s through both repository and direct writes", async (label, inputUrl) => {
+    const company = await createCompany(testDb, { name: `Rejected ${label}`, kind: "standard" });
+    const values = {
+      companyId: company.id,
+      name: `${label} jobs`,
+      url: inputUrl,
+      detectedAdapterType: "static-html",
+      detectedRuntime: "vercel" as const,
+      adapterType: "static-html",
+      runtime: "vercel" as const,
+    };
+
+    await expect(testDb.insert(sources).values(values)).rejects.toThrow();
+    await expect(
+      createSource(testDb, {
+        companyId: company.id,
+        name: `${label} repository jobs`,
+        url: inputUrl,
+        adapterType: "static-html",
+        runtime: "vercel",
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("installs the database URL normalization function and trigger", async () => {
+    const [objects] = await testDb.execute(sql`
+      select
+        to_regprocedure('normalize_source_url(text)')::text as function_name,
+        exists(
+          select 1 from pg_trigger
+          where tgname = 'sources_normalize_url_trigger' and not tgisinternal
+        ) as trigger_exists
+    `);
+
+    expect(objects).toEqual({
+      function_name: "normalize_source_url(text)",
+      trigger_exists: true,
+    });
+  });
+
+  it("normalizes source URLs on direct and repository updates", async () => {
+    const { source } = await createActiveSource("Update URL");
+
+    const [direct] = await testDb
+      .update(sources)
+      .set({ url: "https://EXAMPLE.com:0443/updated/?" })
+      .where(eq(sources.id, source.id))
+      .returning();
+    const repository = await updateSource(testDb, source.id, {
+      url: "https://EXAMPLE.com:0444/updated-again/",
+    });
+
+    expect(direct?.url).toBe("https://example.com/updated");
+    expect(repository.url).toBe("https://example.com:444/updated-again");
+  });
 
   it("resolves concurrent source onboarding to one active URL identity", async () => {
     const company = await createCompany(testDb, { name: "Concurrent", kind: "standard" });

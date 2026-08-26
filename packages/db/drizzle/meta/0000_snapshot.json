@@ -1,5 +1,5 @@
 {
-  "id": "962e211a-c0bf-46c3-a5ff-a3f6b6112300",
+  "id": "91ecb5ed-9658-4220-a48f-eb172d31baee",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -1497,10 +1497,6 @@
         "sources_consecutive_budget_failures_nonnegative": {
           "name": "sources_consecutive_budget_failures_nonnegative",
           "value": "\"sources\".\"consecutive_budget_failures\" >= 0"
-        },
-        "sources_url_canonical": {
-          "name": "sources_url_canonical",
-          "value": "\"sources\".\"url\" = (regexp_replace(regexp_replace(lower(regexp_replace(regexp_replace(btrim(\"sources\".\"url\"), '#.*$', ''), '^([^:]+://[^/?#]+).*$', '\\1')), '^https://(.+):0*443$', 'https://\\1'), '^http://(.+):0*80$', 'http://\\1') || regexp_replace(split_part(regexp_replace(regexp_replace(btrim(\"sources\".\"url\"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?', 1), '/+$', '') || case when strpos(regexp_replace(regexp_replace(btrim(\"sources\".\"url\"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?') = 0 or regexp_replace(regexp_replace(btrim(\"sources\".\"url\"), '#.*$', ''), '^[^:]+://[^/?#]+', '') ~ '\\?$' then '' else substring(regexp_replace(regexp_replace(btrim(\"sources\".\"url\"), '#.*$', ''), '^[^:]+://[^/?#]+', '') from strpos(regexp_replace(regexp_replace(btrim(\"sources\".\"url\"), '#.*$', ''), '^[^:]+://[^/?#]+', ''), '?')) end) and \"sources\".\"url\" ~ '^https://(\\[[0-9a-f:.]+\\]|[a-z0-9.-]+)(:0|:[1-9][0-9]*)?(/[^?#]*)?(\\?[^#]+)?$' and strpos(split_part(regexp_replace(\"sources\".\"url\", '^[^:]+://[^/?#]+', ''), '?', 1), chr(92)) = 0 and lower(split_part(regexp_replace(\"sources\".\"url\", '^[^:]+://[^/?#]+', ''), '?', 1)) !~ '(^|/)(\\.|%2e){1,2}(/|$)'"
         }
       },
       "isRLSEnabled": false
