@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { applyDatabaseMigrations, createDatabase, type Database } from "./client";
+import { companies, sources } from "./schema";
 
 const historicalJournal = {
   version: "7",
@@ -53,6 +54,40 @@ async function createHistoricalMigrationFolder(): Promise<string> {
   return folder;
 }
 
+async function createHistoricalDatabase(): Promise<Database> {
+  upgradeDatabaseName = `job_monitor_upgrade_${randomUUID().replaceAll("-", "")}`;
+  adminDb = createDatabase(urlForDatabase("postgres"));
+  await adminDb.$client.unsafe(`CREATE DATABASE "${upgradeDatabaseName}"`);
+
+  historicalMigrationsFolder = await createHistoricalMigrationFolder();
+  upgradeDb = createDatabase(urlForDatabase(upgradeDatabaseName));
+  await applyDatabaseMigrations(upgradeDb, historicalMigrationsFolder);
+  return upgradeDb;
+}
+
+async function insertHistoricalSources(
+  db: Database,
+  entries: ReadonlyArray<{ label: string; url: string }>,
+): Promise<void> {
+  const [company] = await db
+    .insert(companies)
+    .values({ name: "Historical URL audit", kind: "standard" })
+    .returning();
+  if (!company) throw new Error("historical company was not created");
+
+  await db.insert(sources).values(
+    entries.map(({ label, url }) => ({
+      companyId: company.id,
+      name: label,
+      url,
+      detectedAdapterType: "static-html",
+      detectedRuntime: "vercel" as const,
+      adapterType: "static-html",
+      runtime: "vercel" as const,
+    })),
+  );
+}
+
 afterEach(async () => {
   await upgradeDb?.close();
   upgradeDb = undefined;
@@ -71,16 +106,77 @@ afterEach(async () => {
 });
 
 describe("database migration upgrades", () => {
-  it("upgrades the exact 426d397 migration state once and removes its legacy URL authority", async () => {
-    upgradeDatabaseName = `job_monitor_upgrade_${randomUUID().replaceAll("-", "")}`;
-    adminDb = createDatabase(urlForDatabase("postgres"));
-    await adminDb.$client.unsafe(`CREATE DATABASE "${upgradeDatabaseName}"`);
+  it("upgrades every representative 426d397 URL into a fixed point of the database normalizer", async () => {
+    const db = await createHistoricalDatabase();
 
-    historicalMigrationsFolder = await createHistoricalMigrationFolder();
-    upgradeDb = createDatabase(urlForDatabase(upgradeDatabaseName));
-    await applyDatabaseMigrations(upgradeDb, historicalMigrationsFolder);
+    const historicalUrls = [
+      {
+        label: "percent-encoded path",
+        url: "https://example.com/encoded/a%20b",
+        upgradedUrl: "https://example.com/encoded/a%20b",
+      },
+      {
+        label: "internal path whitespace",
+        url: "https://example.com/raw/a b",
+        upgradedUrl: "https://example.com/raw/a%20b",
+      },
+      {
+        label: "internal query whitespace",
+        url: "https://example.com/query?q=a b",
+        upgradedUrl: "https://example.com/query?q=a%20b",
+      },
+      {
+        label: "malformed percent text",
+        url: "https://example.com/malformed/100%remote",
+        upgradedUrl: "https://example.com/malformed/100%25remote",
+      },
+      {
+        label: "query backslash",
+        url: "https://example.com/query-backslash?q=a\\b",
+        upgradedUrl: "https://example.com/query-backslash?q=a%5Cb",
+      },
+      {
+        label: "oversized numeric port",
+        url: "https://example.com:65536/jobs",
+        upgradedUrl: "https://example.com:65536/jobs",
+      },
+      {
+        label: "percent-encoded backslash",
+        url: "https://example.com/encoded/a%5Cb",
+        upgradedUrl: "https://example.com/encoded/a%5Cb",
+      },
+      {
+        label: "encoded dot-slash lookalike",
+        url: "https://example.com/encoded/%2e%2e%2fjobs",
+        upgradedUrl: "https://example.com/encoded/%2e%2e%2fjobs",
+      },
+    ] as const;
+    await insertHistoricalSources(db, historicalUrls);
 
-    const [historicalState] = await upgradeDb.$client<
+    const [company] = await db.select().from(companies).limit(1);
+    if (!company) throw new Error("historical company was not found");
+    const rejectedBy426d397 = [
+      "http://example.com/jobs",
+      "https://user@example.com/jobs",
+      "https://example.com/a\\b",
+      "https://example.com/a/../jobs",
+      "https://example.com/a/%2e%2e/jobs",
+    ];
+    for (const [index, url] of rejectedBy426d397.entries()) {
+      await expect(
+        db.insert(sources).values({
+          companyId: company.id,
+          name: `historically rejected ${index}`,
+          url,
+          detectedAdapterType: "static-html",
+          detectedRuntime: "vercel",
+          adapterType: "static-html",
+          runtime: "vercel",
+        }),
+      ).rejects.toThrow();
+    }
+
+    const [historicalState] = await db.$client<
       { legacy_constraint: boolean; migration_count: number }[]
     >`
       select
@@ -94,9 +190,9 @@ describe("database migration upgrades", () => {
     `;
     expect(historicalState).toEqual({ legacy_constraint: true, migration_count: 1 });
 
-    await applyDatabaseMigrations(upgradeDb, currentMigrationsFolder);
+    await applyDatabaseMigrations(db, currentMigrationsFolder);
 
-    const [upgradedState] = await upgradeDb.$client<
+    const [upgradedState] = await db.$client<
       {
         function_name: string | null;
         legacy_constraint: boolean;
@@ -128,10 +224,57 @@ describe("database migration upgrades", () => {
       trigger_exists: true,
     });
 
-    await applyDatabaseMigrations(upgradeDb, currentMigrationsFolder);
-    const [{ migration_count: reappliedMigrationCount }] = await upgradeDb.$client<
+    const upgradedRows = await db.$client<{ label: string; normalized_url: string; url: string }[]>`
+      select name as label, url, normalize_source_url(url) as normalized_url
+      from sources
+      order by name
+    `;
+    expect(upgradedRows).toEqual(
+      historicalUrls
+        .map(({ label, upgradedUrl }) => ({
+          label,
+          normalized_url: upgradedUrl,
+          url: upgradedUrl,
+        }))
+        .sort((left, right) => left.label.localeCompare(right.label)),
+    );
+
+    await applyDatabaseMigrations(db, currentMigrationsFolder);
+    const [{ migration_count: reappliedMigrationCount }] = await db.$client<
       { migration_count: number }[]
     >`select count(*)::integer as migration_count from drizzle.__drizzle_migrations`;
     expect(reappliedMigrationCount).toBe(2);
+  });
+
+  it("aborts without changing rows when legacy source URLs collide after normalization", async () => {
+    const db = await createHistoricalDatabase();
+    const historicalUrls = [
+      { label: "raw whitespace", url: "https://example.com/collision/a b" },
+      { label: "encoded whitespace", url: "https://example.com/collision/a%20b" },
+    ] as const;
+    await insertHistoricalSources(db, historicalUrls);
+
+    await expect(applyDatabaseMigrations(db, currentMigrationsFolder)).rejects.toThrow(
+      /source URL normalization collision/,
+    );
+
+    const [state] = await db.$client<
+      { legacy_constraint: boolean; migration_count: number; urls: string[] }[]
+    >`
+      select
+        exists(
+          select 1
+          from pg_constraint
+          where conrelid = 'sources'::regclass
+            and conname = 'sources_url_canonical'
+        ) as legacy_constraint,
+        (select count(*)::integer from drizzle.__drizzle_migrations) as migration_count,
+        (select array_agg(url order by url) from sources) as urls
+    `;
+    expect(state).toEqual({
+      legacy_constraint: true,
+      migration_count: 1,
+      urls: historicalUrls.map(({ url }) => url).sort(),
+    });
   });
 });

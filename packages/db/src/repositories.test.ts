@@ -167,6 +167,8 @@ describe("company and source repository", () => {
       "https://example.com:444/jobs",
     ],
     ["default port", "https://example.com:443/jobs", "https://example.com/jobs"],
+    ["raw path whitespace", "https://example.com/a b", "https://example.com/a%20b"],
+    ["percent-encoded path", "https://example.com/a%20b", "https://example.com/a%20b"],
     ["query value slash", "https://example.com/jobs?next=/", "https://example.com/jobs?next=/"],
   ])(
     "normalizes %s through the same repository and direct-write path",
@@ -203,10 +205,11 @@ describe("company and source repository", () => {
   );
 
   it.each([
+    ["non-HTTPS scheme", "http://example.com/jobs"],
+    ["credentials", "https://user@example.com/jobs"],
     ["dot-segment path", "https://example.com/a/../jobs"],
+    ["percent-encoded dot-segment path", "https://example.com/a/%2e%2e/jobs"],
     ["backslash path", "https://example.com\\jobs"],
-    ["raw space", "https://example.com/a b"],
-    ["percent encoding", "https://example.com/a%20b"],
     ["underscore host", "https://jobs_example.com/jobs"],
   ])("rejects %s through both repository and direct writes", async (label, inputUrl) => {
     const company = await createCompany(testDb, { name: `Rejected ${label}`, kind: "standard" });
