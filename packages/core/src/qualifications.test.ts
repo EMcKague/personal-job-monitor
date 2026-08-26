@@ -22,6 +22,19 @@ describe("extractQualifications", () => {
     });
   });
 
+  it("does not collect a nested preferred section as a minimum requirement", () => {
+    expect(
+      extractQualifications(`
+        <h2>Minimum Qualifications</h2><ul><li>TypeScript</li></ul>
+        <h3>Preferred Qualifications</h3><ul><li>Postgres</li></ul>
+      `),
+    ).toEqual({
+      minimum: ["TypeScript"],
+      preferred: ["Postgres"],
+      confidence: "high",
+    });
+  });
+
   it("collects ordered, deduplicated text until a heading of equal or higher rank", () => {
     expect(
       extractQualifications(`
