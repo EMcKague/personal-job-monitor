@@ -1,0 +1,391 @@
+import { randomUUID } from "node:crypto";
+import type { ScrapedJob, ScrapeResult } from "@job-monitor/core";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { applyMigrations, testDb, truncateAll } from "../../../scripts/test-database";
+import { createDatabase } from "./client";
+import { createCompany, createSource, type SourceWithCompany } from "./company-source-repository";
+import { ingestScrapeResult, type IngestScrapeResultInput } from "./ingest-result";
+import { createScanRun } from "./scan-repository";
+import { jobEvents, jobs, jobVersions, sourceScans, sources } from "./schema";
+
+const observedAt = new Date("2026-08-26T12:00:00Z");
+
+let firstInput: IngestScrapeResultInput;
+
+beforeAll(applyMigrations);
+beforeEach(async () => {
+  await truncateAll();
+  const source = await createSourceWithCompany("Canopy", "standard");
+  firstInput = await createInput(source, softwareJob());
+});
+afterAll(() => testDb.close());
+
+function softwareJob(overrides: Partial<ScrapedJob> = {}): ScrapedJob {
+  return {
+    sourceJobId: "software-123",
+    canonicalUrl: "https://jobs.example.com/software-123?utm_source=monitor",
+    title: "Senior Software Engineer",
+    locations: [{ label: "Lehi, Utah", city: "Lehi", region: "Utah", country: "United States" }],
+    remoteStatus: "hybrid",
+    compensation: {
+      minimum: 140_000,
+      maximum: 180_000,
+      currency: "USD",
+      interval: "year",
+    },
+    compensationText: "$140,000 - $180,000",
+    descriptionHtml:
+      "<h2>Minimum qualifications</h2><ul><li>Five years building web apps</li></ul>" +
+      "<h2>Preferred qualifications</h2><ul><li>TypeScript experience</li></ul>",
+    descriptionText: "adapter text is replaced by normalized HTML text",
+    sourcePostedAt: "2026-08-25T10:00:00.000Z",
+    sourceUpdatedAt: null,
+    ...overrides,
+  };
+}
+
+async function createSourceWithCompany(
+  name: string,
+  kind: "standard" | "goal",
+): Promise<SourceWithCompany> {
+  const company = await createCompany(testDb, { name, kind });
+  const source = await createSource(testDb, {
+    companyId: company.id,
+    name: `${name} jobs`,
+    url: `https://careers.example.com/${name.toLowerCase()}`,
+    adapterType: "greenhouse",
+    runtime: "vercel",
+  });
+  return { ...source, company };
+}
+
+async function createInput(
+  source: SourceWithCompany,
+  ...observedJobs: ScrapedJob[]
+): Promise<IngestScrapeResultInput> {
+  const sourceScanId = randomUUID();
+  const startedAt = new Date(observedAt.getTime() - 5_000);
+  const finishedAt = new Date(observedAt.getTime() - 1_000);
+
+  const { run } = await createScanRun(testDb, {
+    idempotencyKey: `test-${randomUUID()}`,
+    runtime: "vercel",
+    trigger: "manual",
+    slot: "manual",
+    startedAt,
+    expectedSources: 1,
+  });
+  await testDb.insert(sourceScans).values(
+    joblessSourceScanValues({
+      id: sourceScanId,
+      scanRunId: run.id,
+      sourceId: source.id,
+      startedAt,
+      finishedAt,
+      observedCount: observedJobs.length,
+    }),
+  );
+
+  return {
+    scanRunId: run.id,
+    sourceScanId,
+    source,
+    observedAt,
+    result: {
+      sourceId: source.id,
+      adapterVersion: "greenhouse-v1",
+      startedAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      complete: true,
+      emptyResultConfirmed: false,
+      jobs: observedJobs,
+      diagnostics: [],
+    },
+  };
+}
+
+function joblessSourceScanValues(input: {
+  id: string;
+  scanRunId: string;
+  sourceId: string;
+  startedAt: Date;
+  finishedAt: Date;
+  observedCount: number;
+}) {
+  return {
+    ...input,
+    adapterType: "greenhouse",
+    durationMs: input.finishedAt.getTime() - input.startedAt.getTime(),
+    complete: true,
+    status: "healthy" as const,
+    diagnostics: [],
+  };
+}
+
+async function createEmptyInput(
+  source: SourceWithCompany,
+  options: { complete: boolean; emptyResultConfirmed: boolean },
+): Promise<IngestScrapeResultInput> {
+  const input = await createInput(source);
+  return { ...input, result: { ...input.result, ...options } };
+}
+
+async function countRows(table: typeof jobs | typeof jobVersions | typeof jobEvents) {
+  const [row] = await testDb.select({ count: sql<number>`count(*)::int` }).from(table);
+  return row?.count ?? 0;
+}
+
+async function getOnlyJob() {
+  const rows = await testDb.select().from(jobs);
+  expect(rows).toHaveLength(1);
+  return rows[0]!;
+}
+
+describe("transactional scrape-result ingestion", () => {
+  it("creates one job, version, and discovered event", async () => {
+    const summary = await ingestScrapeResult(testDb, firstInput);
+
+    expect(summary).toMatchObject({
+      discovered: 1,
+      updated: 0,
+      inactivated: 0,
+      reactivated: 0,
+    });
+    expect(summary.newApplyNowJobIds).toHaveLength(1);
+    expect(summary.newGoalJobIds).toEqual([]);
+    expect(await countRows(jobs)).toBe(1);
+    expect(await countRows(jobVersions)).toBe(1);
+    expect(await countRows(jobEvents)).toBe(1);
+
+    const stored = await getOnlyJob();
+    expect(stored).toMatchObject({
+      title: "Senior Software Engineer",
+      titleFamily: "software-engineer",
+      seniority: "senior",
+      matchCategory: "apply_now",
+      canonicalUrl: "https://jobs.example.com/software-123",
+      minimumRequirements: ["Five years building web apps"],
+      preferredQualifications: ["TypeScript experience"],
+      qualificationConfidence: "high",
+      active: true,
+    });
+    expect(summary.newApplyNowJobIds).toEqual([stored.id]);
+
+    const [source] = await testDb.select().from(sources);
+    expect(source?.lastMatchAt).toEqual(observedAt);
+  });
+
+  it("is idempotent for an identical repeated observation", async () => {
+    await ingestScrapeResult(testDb, firstInput);
+    const repeatedInput = await createInput(firstInput.source, softwareJob());
+    const laterObservation = new Date("2026-08-26T13:00:00Z");
+
+    const repeated = await ingestScrapeResult(testDb, {
+      ...repeatedInput,
+      observedAt: laterObservation,
+    });
+
+    expect(repeated).toMatchObject({ discovered: 0, updated: 0, inactivated: 0 });
+    expect(repeated.newApplyNowJobIds).toEqual([]);
+    expect(await countRows(jobVersions)).toBe(1);
+    expect(await countRows(jobEvents)).toBe(1);
+    expect((await getOnlyJob()).lastSeenAt).toEqual(laterObservation);
+  });
+
+  it("adds a version and updated event when normalized content changes", async () => {
+    await ingestScrapeResult(testDb, firstInput);
+    const changedInput = await createInput(
+      firstInput.source,
+      softwareJob({ descriptionHtml: "<p>Changed description</p>" }),
+    );
+
+    const changed = await ingestScrapeResult(testDb, changedInput);
+
+    expect(changed).toMatchObject({ discovered: 0, updated: 1, inactivated: 0 });
+    expect(changed.newApplyNowJobIds).toEqual([]);
+    expect(await countRows(jobVersions)).toBe(2);
+    expect(await countRows(jobEvents)).toBe(2);
+    expect((await getOnlyJob()).descriptionText).toBe("Changed description");
+  });
+
+  it("records an update when content returns to an existing historical version", async () => {
+    await ingestScrapeResult(testDb, firstInput);
+    await ingestScrapeResult(
+      testDb,
+      await createInput(
+        firstInput.source,
+        softwareJob({ descriptionHtml: "<p>Changed description</p>" }),
+      ),
+    );
+
+    const reverted = await ingestScrapeResult(
+      testDb,
+      await createInput(firstInput.source, softwareJob()),
+    );
+
+    expect(reverted).toMatchObject({ discovered: 0, updated: 1 });
+    expect(await countRows(jobVersions)).toBe(2);
+    expect(await countRows(jobEvents)).toBe(3);
+  });
+
+  it("inactivates missing jobs only after a trusted complete result", async () => {
+    await ingestScrapeResult(testDb, firstInput);
+    const incomplete = await createEmptyInput(firstInput.source, {
+      complete: false,
+      emptyResultConfirmed: false,
+    });
+
+    expect(await ingestScrapeResult(testDb, incomplete)).toMatchObject({ inactivated: 0 });
+    expect((await getOnlyJob()).active).toBe(true);
+
+    const trustedEmpty = await createEmptyInput(firstInput.source, {
+      complete: true,
+      emptyResultConfirmed: true,
+    });
+    expect(await ingestScrapeResult(testDb, trustedEmpty)).toMatchObject({ inactivated: 1 });
+    const stored = await getOnlyJob();
+    expect(stored.active).toBe(false);
+    expect(stored.inactiveAt).toEqual(observedAt);
+    expect(await countRows(jobEvents)).toBe(2);
+  });
+
+  it("deduplicates jobs without source IDs by normalized canonical URL", async () => {
+    const first = await createInput(
+      firstInput.source,
+      softwareJob({
+        sourceJobId: null,
+        canonicalUrl: "https://jobs.example.com/opening?utm_source=a",
+      }),
+    );
+    const repeated = await createInput(
+      firstInput.source,
+      softwareJob({
+        sourceJobId: null,
+        canonicalUrl: "https://jobs.example.com/opening?utm_medium=b",
+      }),
+    );
+
+    expect(await ingestScrapeResult(testDb, first)).toMatchObject({ discovered: 1 });
+    expect(await ingestScrapeResult(testDb, repeated)).toMatchObject({ discovered: 0, updated: 0 });
+    expect(await countRows(jobs)).toBe(1);
+    expect(await countRows(jobVersions)).toBe(1);
+  });
+
+  it("reactivates a returning job without treating it as newly discovered", async () => {
+    await ingestScrapeResult(testDb, firstInput);
+    await ingestScrapeResult(
+      testDb,
+      await createEmptyInput(firstInput.source, {
+        complete: true,
+        emptyResultConfirmed: true,
+      }),
+    );
+    const returning = await createInput(firstInput.source, softwareJob());
+
+    const summary = await ingestScrapeResult(testDb, returning);
+
+    expect(summary).toMatchObject({ discovered: 0, updated: 0, inactivated: 0, reactivated: 1 });
+    expect(summary.newApplyNowJobIds).toEqual([]);
+    expect((await getOnlyJob()).active).toBe(true);
+    expect((await getOnlyJob()).inactiveAt).toBeNull();
+    expect(await countRows(jobVersions)).toBe(1);
+    expect(await countRows(jobEvents)).toBe(3);
+  });
+
+  it("classifies newly discovered matches at goal companies for digest-only delivery", async () => {
+    const goalSource = await createSourceWithCompany("Google", "goal");
+    const goalInput = await createInput(goalSource, softwareJob());
+
+    const summary = await ingestScrapeResult(testDb, goalInput);
+
+    const stored = await getOnlyJob();
+    expect(stored.matchCategory).toBe("goal");
+    expect(summary.newApplyNowJobIds).toEqual([]);
+    expect(summary.newGoalJobIds).toEqual([stored.id]);
+  });
+
+  it("does not inactivate jobs after a suspicious unconfirmed zero result", async () => {
+    await ingestScrapeResult(testDb, firstInput);
+    const suspiciousZero = await createEmptyInput(firstInput.source, {
+      complete: true,
+      emptyResultConfirmed: false,
+    });
+
+    const summary = await ingestScrapeResult(testDb, suspiciousZero);
+
+    expect(summary.inactivated).toBe(0);
+    expect((await getOnlyJob()).active).toBe(true);
+  });
+
+  it("persists excluded developer-adjacent jobs without reporting them as matches", async () => {
+    const excludedInput = await createInput(
+      firstInput.source,
+      softwareJob({ sourceJobId: "qa-123", title: "Senior QA Test Engineer" }),
+    );
+
+    const summary = await ingestScrapeResult(testDb, excludedInput);
+
+    expect(summary).toMatchObject({ discovered: 1 });
+    expect(summary.newApplyNowJobIds).toEqual([]);
+    expect(summary.newGoalJobIds).toEqual([]);
+    expect((await getOnlyJob()).matchCategory).toBe("excluded");
+    const [source] = await testDb
+      .select()
+      .from(sources)
+      .where(eq(sources.id, firstInput.source.id));
+    expect(source?.lastMatchAt).toBeNull();
+  });
+
+  it("rolls back the first job when a second scraped job cannot be persisted", async () => {
+    const invalidResult: ScrapeResult = {
+      ...firstInput.result,
+      jobs: [
+        softwareJob(),
+        softwareJob({
+          sourceJobId: "invalid",
+          canonicalUrl: "https://jobs.example.com/invalid",
+          compensation: {
+            minimum: 100_000_000_000_000,
+            maximum: 100_000_000_000_000,
+            currency: "USD",
+            interval: "year",
+          },
+        }),
+      ],
+    };
+
+    await expect(
+      ingestScrapeResult(testDb, { ...firstInput, result: invalidResult }),
+    ).rejects.toThrow();
+    expect(await countRows(jobs)).toBe(0);
+    expect(await countRows(jobVersions)).toBe(0);
+    expect(await countRows(jobEvents)).toBe(0);
+  });
+
+  it("handles identical concurrent ingestion without duplicate rows or errors", async () => {
+    const peerDb = createPeerDatabase();
+    try {
+      const concurrentInput = await createInput(firstInput.source, softwareJob());
+
+      const [first, second] = await Promise.all([
+        ingestScrapeResult(testDb, concurrentInput),
+        ingestScrapeResult(peerDb, concurrentInput),
+      ]);
+
+      expect(first.discovered + second.discovered).toBe(1);
+      expect(first.newApplyNowJobIds.length + second.newApplyNowJobIds.length).toBe(1);
+      expect(await countRows(jobs)).toBe(1);
+      expect(await countRows(jobVersions)).toBe(1);
+      expect(await countRows(jobEvents)).toBe(1);
+    } finally {
+      await peerDb.close();
+    }
+  });
+});
+
+function createPeerDatabase() {
+  const url = process.env.TEST_DATABASE_URL;
+  if (!url) throw new Error("TEST_DATABASE_URL is required");
+  return createDatabase(url);
+}
