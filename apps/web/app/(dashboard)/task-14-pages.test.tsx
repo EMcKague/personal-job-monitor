@@ -470,7 +470,9 @@ describe("Task 14 page validation and operations rendering", () => {
     expect(html).toContain("45.0 s");
     expect(html).toContain("pagination incomplete");
     expect(html).toContain("Stopped after page 2.");
-    expect(html).toContain("More valid diagnostics were recorded; only the first 100 are shown.");
+    expect(html).toContain(
+      "Additional diagnostic entries were omitted; only the first 100 are shown.",
+    );
     expect(html).toContain("Source outcomes for this scan");
   });
 });

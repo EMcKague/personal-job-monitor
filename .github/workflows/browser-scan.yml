@@ -14,6 +14,8 @@ on:
 concurrency:
   group: browser-job-board-scan
   cancel-in-progress: false
+permissions:
+  contents: read
 jobs:
   scan:
     timeout-minutes: 30

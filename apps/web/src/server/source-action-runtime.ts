@@ -13,11 +13,15 @@ import {
   findSourceWithCompanyById,
   type Database,
 } from "@job-monitor/db";
+import { createResendSender } from "@job-monitor/email";
 import { revalidatePath } from "next/cache";
 import { createAdapterRegistry } from "./adapter-registry";
+import { createE2eServerRuntime, type E2eServerRuntime } from "./e2e-runtime";
 import { resolveHost } from "./resolve-host";
 import type { SourceActionRuntime } from "./source-actions";
 import { createDatabaseScanPorts } from "./services/database-scan-ports";
+import { finalizeManualScanNotifications } from "./services/manual-scan-notifications";
+import { finalizeImmediateBatch, processNotificationOutbox } from "./services/notifications";
 import {
   applySourceOverride,
   pauseSourceById,
@@ -45,26 +49,34 @@ async function withDatabase<T>(operation: (db: Database) => Promise<T>): Promise
   }
 }
 
-function detectionDependencies(db: Database): SourceDetectionDependencies {
-  const safeFetch = createSafeFetch({ resolve: resolveHost });
+function detectionDependencies(
+  db: Database,
+  e2eRuntime: E2eServerRuntime | null,
+): SourceDetectionDependencies {
+  const safeFetch = e2eRuntime?.fetch ?? createSafeFetch({ resolve: resolveHost });
   return {
     db,
-    validateUrl: (url) => validatePublicHttpsUrl(url, resolveHost),
+    validateUrl: (url) =>
+      e2eRuntime
+        ? Promise.resolve(e2eRuntime.validateSourceUrl(url))
+        : validatePublicHttpsUrl(url, resolveHost),
     detect: (url) => detectSource({ url, fetch: safeFetch }),
   };
 }
 
 export function composeProductionSourceActionRuntime(): SourceActionRuntime {
+  const e2eRuntime = createE2eServerRuntime(process.env);
+  const now = e2eRuntime?.now ?? (() => new Date());
   return {
     createSource(input) {
       return withDatabase(async (db) => {
-        const dependencies = detectionDependencies(db);
+        const dependencies = detectionDependencies(db, e2eRuntime);
         return createSourceFromUrlWithDependencies(input, dependencies);
       });
     },
     updateSource(input) {
       return withDatabase((db) =>
-        updateSourceFromUrlWithDependencies(input, detectionDependencies(db)),
+        updateSourceFromUrlWithDependencies(input, detectionDependencies(db, e2eRuntime)),
       );
     },
     applyOverride(input) {
@@ -74,7 +86,10 @@ export function composeProductionSourceActionRuntime(): SourceActionRuntime {
     },
     resetClassification(sourceId) {
       return withDatabase(async (db) => {
-        await resetSourceClassificationWithDependencies(sourceId, detectionDependencies(db));
+        await resetSourceClassificationWithDependencies(
+          sourceId,
+          detectionDependencies(db, e2eRuntime),
+        );
       });
     },
     pauseSource(sourceId) {
@@ -91,26 +106,41 @@ export function composeProductionSourceActionRuntime(): SourceActionRuntime {
     },
     scanSourceNow(sourceId) {
       return withDatabase(async (db) => {
-        const safeFetch = createSafeFetch({ resolve: resolveHost });
+        const safeFetch = e2eRuntime?.fetch ?? createSafeFetch({ resolve: resolveHost });
         const adapters = createAdapterRegistry([
           createGreenhouseAdapter(safeFetch),
           createLeverAdapter(safeFetch),
           createAshbyAdapter(safeFetch),
           createStaticHtmlAdapter(safeFetch),
         ]);
-        return scanSourceNowWithDependencies(sourceId, {
+        const result = await scanSourceNowWithDependencies(sourceId, {
           loadSource: (id) => findSourceWithCompanyById(db, id),
-          now: () => new Date(),
+          now,
           runScan: async (input) => {
             return runLightweightScan({
               ...input,
-              ports: createDatabaseScanPorts(db, { adapters }),
+              ports: createDatabaseScanPorts(db, { adapters, now }),
             });
           },
         });
+        const sender =
+          e2eRuntime?.sender ??
+          createResendSender(
+            process.env.RESEND_API_KEY ??
+              (() => {
+                throw new Error("Dashboard email delivery is not configured");
+              })(),
+          );
+        await finalizeManualScanNotifications(result, {
+          finalizeImmediateBatch: (scanRunId) => finalizeImmediateBatch(db, scanRunId),
+          processNotificationOutbox: (finishedAt) =>
+            processNotificationOutbox(db, sender, finishedAt),
+          now,
+        });
+        return result;
       });
     },
-    now: () => new Date(),
+    now,
     revalidatePath,
   };
 }

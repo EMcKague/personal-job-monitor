@@ -319,7 +319,7 @@ describe("diagnostic list", () => {
     expect(screen.queryByRole("list")).not.toBeInTheDocument();
   });
 
-  it("announces when additional valid diagnostics were truncated", () => {
+  it("uses neutral wording when the unseen diagnostic tail may be malformed", () => {
     render(
       <DiagnosticList
         diagnostics={[{ category: "pagination_incomplete", message: "Visible warning" }]}
@@ -330,7 +330,7 @@ describe("diagnostic list", () => {
 
     expect(screen.getByText("Visible warning")).toBeVisible();
     expect(screen.getByRole("note")).toHaveTextContent(
-      "More valid diagnostics were recorded; only the first 100 are shown.",
+      "Additional diagnostic entries were omitted; only the first 100 are shown.",
     );
   });
 });

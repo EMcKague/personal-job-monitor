@@ -17,6 +17,7 @@ import {
 } from "@job-monitor/db";
 import { createResendSender, type EmailSender } from "@job-monitor/email";
 import { createAdapterRegistry, type AdapterRegistry } from "../adapter-registry";
+import { createE2eServerRuntime } from "../e2e-runtime";
 import { resolveHost } from "../resolve-host";
 import {
   createDatabaseScanPorts,
@@ -42,6 +43,7 @@ type WebRuntime = {
   db: Database;
   sender: EmailSender;
   adapters: AdapterRegistry;
+  now(): Date;
 };
 
 let cachedRuntime: WebRuntime | undefined;
@@ -75,17 +77,19 @@ function runtime(): WebRuntime {
   if (cachedRuntime) return cachedRuntime;
   const env = parseWebEnv(process.env);
   const db = createDatabase(env.DATABASE_URL);
-  const safeFetch = createSafeFetch({ resolve: resolveHost });
+  const e2eRuntime = createE2eServerRuntime(process.env);
+  const safeFetch = e2eRuntime?.fetch ?? createSafeFetch({ resolve: resolveHost });
   cachedRuntime = {
     env,
     db,
-    sender: createResendSender(env.RESEND_API_KEY),
+    sender: e2eRuntime?.sender ?? createResendSender(env.RESEND_API_KEY),
     adapters: createAdapterRegistry([
       createGreenhouseAdapter(safeFetch),
       createLeverAdapter(safeFetch),
       createAshbyAdapter(safeFetch),
       createStaticHtmlAdapter(safeFetch),
     ]),
+    now: e2eRuntime?.now ?? (() => new Date()),
   };
   return cachedRuntime;
 }
@@ -114,10 +118,10 @@ async function isScanRunTerminal(db: Database, scanRunId: string): Promise<boole
 
 export async function handleScraperSources(request: Request): Promise<Response> {
   return withProductionBearer(request, "SCRAPER_INGEST_SECRET", async () => {
-    const { db, env } = runtime();
+    const { db, env, now } = runtime();
     return await createScraperSourcesHandler({
       secret: env.SCRAPER_INGEST_SECRET,
-      now: () => new Date(),
+      now,
       randomId: randomUUID,
       createScanRun: (input) => createScanRun(db, input),
       leaseSources: (input) => leaseSources(db, input),
@@ -128,10 +132,10 @@ export async function handleScraperSources(request: Request): Promise<Response> 
 
 export async function handleScraperIngest(request: Request): Promise<Response> {
   return withProductionBearer(request, "SCRAPER_INGEST_SECRET", async () => {
-    const { db, env } = runtime();
+    const { db, env, now } = runtime();
     return await createScraperIngestHandler({
       secret: env.SCRAPER_INGEST_SECRET,
-      now: () => new Date(),
+      now,
       processBrowserResult: (input) => processBrowserScrapeResult(db, input),
     })(request);
   });
@@ -139,10 +143,10 @@ export async function handleScraperIngest(request: Request): Promise<Response> {
 
 export async function handleScraperComplete(request: Request): Promise<Response> {
   return withProductionBearer(request, "SCRAPER_INGEST_SECRET", async () => {
-    const { db, env, sender } = runtime();
+    const { db, env, sender, now } = runtime();
     return await createScraperCompleteHandler({
       secret: env.SCRAPER_INGEST_SECRET,
-      now: () => new Date(),
+      now,
       completeScanRun: ({ scanRunId, finishedAt }) =>
         completeBrowserScanRun(db, { id: scanRunId, finishedAt }),
       finalizeImmediateBatch: (scanRunId) => finalizeImmediateBatch(db, scanRunId),
@@ -154,10 +158,10 @@ export async function handleScraperComplete(request: Request): Promise<Response>
 
 export async function handleLightweightCron(request: Request): Promise<Response> {
   return withProductionBearer(request, "CRON_SECRET", async () => {
-    const { db, env, sender, adapters } = runtime();
+    const { db, env, sender, adapters, now } = runtime();
     return await createLightweightCronHandler({
       secret: env.CRON_SECRET,
-      now: () => new Date(),
+      now,
       finalizeStaleRuns: ({ now }) =>
         finalizeStaleRuns({ now, ports: createDatabaseStaleRunPorts(db) }),
       runLightweightScan: ({ trigger, slot, now }) =>
@@ -178,10 +182,10 @@ export async function handleLightweightCron(request: Request): Promise<Response>
 
 export async function handleDigestCron(request: Request): Promise<Response> {
   return withProductionBearer(request, "CRON_SECRET", async () => {
-    const { db, env, sender } = runtime();
+    const { db, env, sender, now } = runtime();
     return await createDigestCronHandler({
       secret: env.CRON_SECRET,
-      now: () => new Date(),
+      now,
       finalizeStaleRuns: ({ now }) =>
         finalizeStaleRuns({ now, ports: createDatabaseStaleRunPorts(db) }),
       buildAndQueueDigest: (input) => buildAndQueueDigest(db, input),

@@ -180,12 +180,8 @@
           "name": "job_events_scan_run_id_scan_runs_id_fk",
           "tableFrom": "job_events",
           "tableTo": "scan_runs",
-          "columnsFrom": [
-            "scan_run_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["scan_run_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         },
@@ -193,12 +189,8 @@
           "name": "job_events_source_scan_id_source_scans_id_fk",
           "tableFrom": "job_events",
           "tableTo": "source_scans",
-          "columnsFrom": [
-            "source_scan_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["source_scan_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         },
@@ -206,12 +198,8 @@
           "name": "job_events_job_id_jobs_id_fk",
           "tableFrom": "job_events",
           "tableTo": "jobs",
-          "columnsFrom": [
-            "job_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["job_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         }
@@ -391,12 +379,8 @@
           "name": "job_versions_job_id_jobs_id_fk",
           "tableFrom": "job_versions",
           "tableTo": "jobs",
-          "columnsFrom": [
-            "job_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["job_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         },
@@ -404,12 +388,8 @@
           "name": "job_versions_source_scan_id_source_scans_id_fk",
           "tableFrom": "job_versions",
           "tableTo": "source_scans",
-          "columnsFrom": [
-            "source_scan_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["source_scan_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         }
@@ -718,12 +698,8 @@
           "name": "jobs_source_id_sources_id_fk",
           "tableFrom": "jobs",
           "tableTo": "sources",
-          "columnsFrom": [
-            "source_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["source_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         },
@@ -731,12 +707,8 @@
           "name": "jobs_company_id_companies_id_fk",
           "tableFrom": "jobs",
           "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["company_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         }
@@ -880,9 +852,7 @@
         "notification_outbox_idempotency_key_unique": {
           "name": "notification_outbox_idempotency_key_unique",
           "nullsNotDistinct": false,
-          "columns": [
-            "idempotency_key"
-          ]
+          "columns": ["idempotency_key"]
         }
       },
       "policies": {},
@@ -997,12 +967,8 @@
           "name": "notifications_outbox_id_notification_outbox_id_fk",
           "tableFrom": "notifications",
           "tableTo": "notification_outbox",
-          "columnsFrom": [
-            "outbox_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["outbox_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         },
@@ -1010,12 +976,8 @@
           "name": "notifications_scan_run_id_scan_runs_id_fk",
           "tableFrom": "notifications",
           "tableTo": "scan_runs",
-          "columnsFrom": [
-            "scan_run_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["scan_run_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         }
@@ -1118,9 +1080,7 @@
         "scan_runs_idempotency_key_unique": {
           "name": "scan_runs_idempotency_key_unique",
           "nullsNotDistinct": false,
-          "columns": [
-            "idempotency_key"
-          ]
+          "columns": ["idempotency_key"]
         }
       },
       "policies": {},
@@ -1253,12 +1213,8 @@
           "name": "source_scans_scan_run_id_scan_runs_id_fk",
           "tableFrom": "source_scans",
           "tableTo": "scan_runs",
-          "columnsFrom": [
-            "scan_run_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["scan_run_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         },
@@ -1266,12 +1222,8 @@
           "name": "source_scans_source_id_sources_id_fk",
           "tableFrom": "source_scans",
           "tableTo": "sources",
-          "columnsFrom": [
-            "source_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["source_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         }
@@ -1536,12 +1488,8 @@
           "name": "sources_company_id_companies_id_fk",
           "tableFrom": "sources",
           "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["company_id"],
+          "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         }
@@ -1570,94 +1518,52 @@
     "public.company_kind": {
       "name": "company_kind",
       "schema": "public",
-      "values": [
-        "standard",
-        "goal"
-      ]
+      "values": ["standard", "goal"]
     },
     "public.delivery_status": {
       "name": "delivery_status",
       "schema": "public",
-      "values": [
-        "pending",
-        "sending",
-        "delivered",
-        "failed"
-      ]
+      "values": ["pending", "sending", "delivered", "failed"]
     },
     "public.job_event_type": {
       "name": "job_event_type",
       "schema": "public",
-      "values": [
-        "discovered",
-        "updated",
-        "inactivated",
-        "reactivated"
-      ]
+      "values": ["discovered", "updated", "inactivated", "reactivated"]
     },
     "public.match_category": {
       "name": "match_category",
       "schema": "public",
-      "values": [
-        "apply_now",
-        "goal",
-        "excluded"
-      ]
+      "values": ["apply_now", "goal", "excluded"]
     },
     "public.notification_type": {
       "name": "notification_type",
       "schema": "public",
-      "values": [
-        "immediate",
-        "digest"
-      ]
+      "values": ["immediate", "digest"]
     },
     "public.qualification_conf": {
       "name": "qualification_conf",
       "schema": "public",
-      "values": [
-        "high",
-        "medium",
-        "low"
-      ]
+      "values": ["high", "medium", "low"]
     },
     "public.remote_status": {
       "name": "remote_status",
       "schema": "public",
-      "values": [
-        "remote",
-        "hybrid",
-        "onsite",
-        "unknown"
-      ]
+      "values": ["remote", "hybrid", "onsite", "unknown"]
     },
     "public.scan_status": {
       "name": "scan_status",
       "schema": "public",
-      "values": [
-        "running",
-        "complete",
-        "partial",
-        "failed"
-      ]
+      "values": ["running", "complete", "partial", "failed"]
     },
     "public.scan_trigger": {
       "name": "scan_trigger",
       "schema": "public",
-      "values": [
-        "schedule",
-        "manual",
-        "stale_finalizer",
-        "live_smoke"
-      ]
+      "values": ["schedule", "manual", "stale_finalizer", "live_smoke"]
     },
     "public.source_runtime": {
       "name": "source_runtime",
       "schema": "public",
-      "values": [
-        "vercel",
-        "github_actions"
-      ]
+      "values": ["vercel", "github_actions"]
     },
     "public.source_status": {
       "name": "source_status",

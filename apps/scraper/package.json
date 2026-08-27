@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit",
+    "live-smoke": "tsx src/live-smoke.ts",
     "typecheck": "tsc --noEmit",
     "scan": "tsx src/cli.ts"
   },

@@ -54,17 +54,19 @@ export function extractQualifications(html: string): QualificationSections {
           if (siblingGroup || headingRank(sibling.tagName) <= rank) return false;
         }
 
-        if (sibling.tagName === "p" || sibling.tagName === "li") addText(destination, $(sibling).text());
+        if (sibling.tagName === "p" || sibling.tagName === "li")
+          addText(destination, $(sibling).text());
         $(sibling)
           .find("li, p")
           .each((_, element) => addText(destination, $(element).text()));
       });
   });
 
-  const confidence: QualificationConfidence = hasMinimumHeading && hasPreferredHeading
-    ? "high"
-    : hasMinimumHeading || hasPreferredHeading
-      ? "medium"
-      : "low";
+  const confidence: QualificationConfidence =
+    hasMinimumHeading && hasPreferredHeading
+      ? "high"
+      : hasMinimumHeading || hasPreferredHeading
+        ? "medium"
+        : "low";
   return { minimum, preferred, confidence };
 }

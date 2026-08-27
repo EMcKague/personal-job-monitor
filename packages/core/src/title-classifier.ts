@@ -14,7 +14,10 @@ export type MatchClassification = TitleClassification & {
 const EXCLUSIONS = [
   ["manager", /\b(manager|director|vice president|vp)\b/i],
   ["internship", /\b(intern|internship)\b/i],
-  ["qa-test", /\b(qa|quality assurance|test engineer|sdet|test automation|developer in test|engineer in test)\b/i],
+  [
+    "qa-test",
+    /\b(qa|quality assurance|test engineer|sdet|test automation|developer in test|engineer in test)\b/i,
+  ],
   ["data-ml", /\b(data engineer|machine learning engineer|ml engineer)\b/i],
   ["security", /\bsecurity engineer\b/i],
   ["solutions-sales-support", /\b(solutions|sales|support) engineer\b/i],
@@ -46,7 +49,11 @@ const SENIORITIES = [
 ] as const;
 
 function normalizeTitle(title: string): string {
-  return title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
+  return title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/\s+/g, " ");
 }
 
 export function classifyTitle(title: string): TitleClassification {
@@ -65,7 +72,8 @@ export function classifyTitle(title: string): TitleClassification {
     return { included: false, family: null, seniority: "unknown", reasons };
   }
 
-  const seniority = SENIORITIES.find(([, pattern]) => pattern.test(normalizedTitle))?.[0] ?? "unknown";
+  const seniority =
+    SENIORITIES.find(([, pattern]) => pattern.test(normalizedTitle))?.[0] ?? "unknown";
   reasons.push(`included:${family[0]}`, `seniority:${seniority}`);
 
   return { included: true, family: family[0], seniority, reasons };

@@ -1,6 +1,7 @@
 import NextAuth, { type NextAuthConfig, type NextAuthResult } from "next-auth";
 import Google from "next-auth/providers/google";
 import { redirect } from "next/navigation";
+import { createE2eServerRuntime } from "./server/e2e-runtime";
 import { canGoogleProfileSignIn } from "./server/http/authorization";
 
 export const authConfig: NextAuthConfig = {
@@ -22,7 +23,7 @@ export const signIn: NextAuthResult["signIn"] = nextAuth.signIn;
 export const signOut: NextAuthResult["signOut"] = nextAuth.signOut;
 
 export async function requireAdmin() {
-  const session = await auth();
+  const session = createE2eServerRuntime(process.env)?.adminSession ?? (await auth());
   if (
     !session?.user?.email ||
     !canGoogleProfileSignIn(

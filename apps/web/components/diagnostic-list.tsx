@@ -21,7 +21,7 @@ export function DiagnosticList({
     .slice(0, 100);
   const truncationNotice = diagnosticsTruncated ? (
     <p className="bounded-notice" role="note">
-      More valid diagnostics were recorded; only the first 100 are shown.
+      Additional diagnostic entries were omitted; only the first 100 are shown.
     </p>
   ) : null;
   if (valid.length === 0) {
