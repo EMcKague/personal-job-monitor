@@ -1,0 +1,26 @@
+{
+  "name": "@job-monitor/web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@job-monitor/adapters": "workspace:*",
+    "@job-monitor/config": "workspace:*",
+    "@job-monitor/core": "workspace:*",
+    "@job-monitor/db": "workspace:*",
+    "next": "16.3.3",
+    "p-limit": "7.3.1",
+    "react": "19.2.8",
+    "react-dom": "19.2.8"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3"
+  }
+}
