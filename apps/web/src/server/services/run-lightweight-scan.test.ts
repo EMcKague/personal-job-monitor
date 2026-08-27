@@ -293,6 +293,22 @@ describe("runLightweightScan", () => {
     expect(fake.calls.leases[0]?.limit).toBe(100);
     expect(fake.calls.attempts).toEqual([SOURCE_IDS[1]]);
     expect(fake.calls.releases).toEqual([SOURCE_IDS[1]]);
+    expect(fake.calls.completions[0]).toMatchObject({
+      expectedSources: 1,
+      completedSources: 1,
+    });
+  });
+
+  it("persists zero expected and completed sources when nothing is leased", async () => {
+    const fake = fakePorts({ sources: [] });
+
+    const summary = await runLightweightScan(scheduledInput(fake.ports));
+
+    expect(summary).toMatchObject({ sourcesSucceeded: 0, sourcesFailed: 0 });
+    expect(fake.calls.completions[0]).toMatchObject({
+      expectedSources: 0,
+      completedSources: 0,
+    });
   });
 
   it("caps adapter concurrency at three even when the caller asks for more", async () => {

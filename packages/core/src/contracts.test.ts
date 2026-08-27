@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { CompensationSchema, ScrapedJobSchema, ScrapeResultSchema } from "./contracts";
+import {
+  CompensationSchema,
+  ScrapedJobSchema,
+  ScrapeResultSchema,
+  isTrustedScrapeResult,
+} from "./contracts";
 
 const scrapedJob = {
   sourceJobId: "opening-123",
@@ -17,6 +22,39 @@ const scrapedJob = {
 };
 
 describe("shared scrape contracts", () => {
+  it.each([
+    [{ complete: true, emptyResultConfirmed: true, jobs: [], diagnostics: [] }, true],
+    [
+      {
+        complete: true,
+        emptyResultConfirmed: true,
+        jobs: [],
+        diagnostics: [
+          {
+            category: "qualification_parse_warning",
+            message: "requirements uncertain",
+            retryable: false,
+          },
+        ],
+      },
+      true,
+    ],
+    [
+      {
+        complete: true,
+        emptyResultConfirmed: true,
+        jobs: [],
+        diagnostics: [
+          { category: "pagination_incomplete", message: "page missing", retryable: false },
+        ],
+      },
+      false,
+    ],
+    [{ complete: true, emptyResultConfirmed: false, jobs: [], diagnostics: [] }, false],
+  ] as const)("centralizes trusted completeness for ingestion %#", (result, trusted) => {
+    expect(isTrustedScrapeResult(result)).toBe(trusted);
+  });
+
   it("rejects a canonical URL that is not HTTPS", () => {
     expect(() =>
       ScrapedJobSchema.parse({ ...scrapedJob, canonicalUrl: "http://example.com/job" }),

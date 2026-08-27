@@ -118,6 +118,7 @@ export function createDatabaseScanPorts(
         id: input.scanRunId,
         status: input.status,
         finishedAt: input.finishedAt,
+        expectedSources: input.expectedSources,
         completedSources: input.completedSources,
         summary: input.summary,
       });

@@ -4,14 +4,28 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { applyMigrations, testDb, truncateAll } from "../../../scripts/test-database";
 import { createDatabase } from "./client";
-import { createCompany, createSource, type SourceWithCompany } from "./company-source-repository";
 import {
+  createCompany,
+  createSource,
+  leaseSources,
+  type SourceWithCompany,
+} from "./company-source-repository";
+import {
+  BrowserIngestionConflictError,
+  ingestBrowserScrapeResultInTransaction,
+  ingestBrowserScrapeResultWithSourceScan,
   ingestScrapeResult,
   ingestScrapeResultWithSourceScan,
   type IngestScrapeResultInput,
+  type IngestScrapeResultWithSourceScanInput,
 } from "./ingest-result";
-import { createScanRun, recordSourceScan } from "./scan-repository";
-import { jobEvents, jobs, jobVersions, sourceScans, sources } from "./schema";
+import {
+  createScanRun,
+  finalizeStaleBrowserRun,
+  finalizeStaleBrowserRunInTransaction,
+  recordSourceScan,
+} from "./scan-repository";
+import { jobEvents, jobs, jobVersions, notificationOutbox, sourceScans, sources } from "./schema";
 
 const observedAt = new Date("2026-08-26T12:00:00Z");
 
@@ -53,6 +67,7 @@ function softwareJob(overrides: Partial<ScrapedJob> = {}): ScrapedJob {
 async function createSourceWithCompany(
   name: string,
   kind: "standard" | "goal",
+  runtime: "vercel" | "github_actions" = "vercel",
 ): Promise<SourceWithCompany> {
   const company = await createCompany(testDb, { name, kind });
   const source = await createSource(testDb, {
@@ -60,9 +75,58 @@ async function createSourceWithCompany(
     name: `${name} jobs`,
     url: `https://careers.example.com/${name.toLowerCase()}`,
     adapterType: "greenhouse",
-    runtime: "vercel",
+    runtime,
   });
   return { ...source, company };
+}
+
+async function waitForBlockedScanQuery(observer: ReturnType<typeof createDatabase>) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const [row] = await observer.$client<{ blocked: number }[]>`
+      select count(*)::int as blocked
+      from pg_stat_activity
+      where datname = current_database()
+        and wait_event_type = 'Lock'
+        and query like '%scan_runs%'
+    `;
+    if ((row?.blocked ?? 0) > 0) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("timed out waiting for scan row lock contention");
+}
+
+async function createBrowserIngestInput(
+  source: SourceWithCompany,
+  scanRunId: string,
+  job: ScrapedJob,
+): Promise<IngestScrapeResultWithSourceScanInput> {
+  const startedAt = new Date(observedAt.getTime() - 5_000);
+  const finishedAt = new Date(observedAt.getTime() - 1_000);
+  return {
+    scanRunId,
+    source,
+    observedAt,
+    result: {
+      sourceId: source.id,
+      adapterVersion: "browser-v1",
+      startedAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      complete: true,
+      emptyResultConfirmed: false,
+      jobs: [job],
+      diagnostics: [],
+    },
+    sourceScan: {
+      adapterType: source.adapterType,
+      startedAt,
+      finishedAt,
+      durationMs: finishedAt.getTime() - startedAt.getTime(),
+      observedCount: 1,
+      complete: true,
+      status: "healthy",
+      diagnostics: [],
+    },
+  };
 }
 
 async function createInput(
@@ -134,6 +198,47 @@ async function createEmptyInput(
 ): Promise<IngestScrapeResultInput> {
   const input = await createInput(source);
   return { ...input, result: { ...input.result, ...options } };
+}
+
+async function createAtomicEmptyInput(
+  source: SourceWithCompany,
+  diagnostics: ScrapeResult["diagnostics"],
+): Promise<IngestScrapeResultWithSourceScanInput> {
+  const startedAt = new Date(observedAt.getTime() - 5_000);
+  const finishedAt = new Date(observedAt.getTime() - 1_000);
+  const { run } = await createScanRun(testDb, {
+    idempotencyKey: `atomic-empty-${randomUUID()}`,
+    runtime: "vercel",
+    trigger: "manual",
+    slot: "manual",
+    startedAt,
+    expectedSources: 1,
+  });
+  return {
+    scanRunId: run.id,
+    source,
+    observedAt,
+    result: {
+      sourceId: source.id,
+      adapterVersion: "greenhouse-v1",
+      startedAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      complete: true,
+      emptyResultConfirmed: true,
+      jobs: [],
+      diagnostics,
+    },
+    sourceScan: {
+      adapterType: source.adapterType,
+      startedAt,
+      finishedAt,
+      durationMs: finishedAt.getTime() - startedAt.getTime(),
+      observedCount: 0,
+      complete: true,
+      status: "healthy",
+      diagnostics,
+    },
+  };
 }
 
 async function countRows(table: typeof jobs | typeof jobVersions | typeof jobEvents) {
@@ -230,6 +335,183 @@ describe("transactional scrape-result ingestion", () => {
     expect(await testDb.select().from(sourceScans)).toEqual([
       expect.objectContaining({ complete: false, status: "warning", observedCount: 2 }),
     ]);
+  });
+
+  it("rejects the browser ingestion variant for a non-browser scan before writing", async () => {
+    const input = await createAtomicEmptyInput(firstInput.source, []);
+    const baseline = await testDb.$count(sourceScans);
+
+    await expect(ingestBrowserScrapeResultWithSourceScan(testDb, input)).rejects.toMatchObject({
+      code: "scan_not_browser",
+    });
+    expect(await testDb.$count(sourceScans)).toBe(baseline);
+  });
+
+  it("rejects browser ingestion without an unexpired source lease before writing", async () => {
+    const source = await createSourceWithCompany(
+      "Browser Expired Lease",
+      "standard",
+      "github_actions",
+    );
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "browser-expired-lease",
+      runtime: "github_actions",
+      trigger: "manual",
+      startedAt: new Date(observedAt.getTime() - 60_000),
+      expectedSources: 1,
+    });
+    await leaseSources(testDb, {
+      runtime: "github_actions",
+      scanRunId: run.id,
+      requestedSourceId: source.id,
+      limit: 1,
+      now: new Date(observedAt.getTime() - 120_000),
+      leaseMs: 60_000,
+    });
+    const input = await createBrowserIngestInput(source, run.id, softwareJob());
+    const baseline = await testDb.$count(sourceScans);
+
+    await expect(ingestBrowserScrapeResultWithSourceScan(testDb, input)).rejects.toMatchObject({
+      code: "source_lease_inactive",
+    });
+    expect(await testDb.$count(sourceScans)).toBe(baseline);
+  });
+
+  it("lets browser ingestion holding the scan lock commit before stale finalization captures its event", async () => {
+    const source = await createSourceWithCompany(
+      "Browser Ingest Winner",
+      "standard",
+      "github_actions",
+    );
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "browser-ingest-wins",
+      runtime: "github_actions",
+      trigger: "schedule",
+      startedAt: new Date(observedAt.getTime() - 21 * 60_000),
+      expectedSources: 1,
+    });
+    await leaseSources(testDb, {
+      runtime: "github_actions",
+      scanRunId: run.id,
+      requestedSourceId: source.id,
+      limit: 1,
+      now: new Date(observedAt.getTime() - 60_000),
+      leaseMs: 120_000,
+    });
+    const input = await createBrowserIngestInput(source, run.id, softwareJob());
+    const finalizer = createPeerDatabase();
+    const observer = createPeerDatabase();
+    let finalization!: ReturnType<typeof finalizeStaleBrowserRun>;
+    try {
+      await testDb.transaction(async (tx) => {
+        await ingestBrowserScrapeResultInTransaction(tx, input);
+        finalization = finalizeStaleBrowserRun(finalizer, {
+          scanRunId: run.id,
+          now: new Date(observedAt.getTime() + 120_001),
+        });
+        await waitForBlockedScanQuery(observer);
+      });
+
+      await expect(finalization).resolves.toMatchObject({ finalized: true });
+      const [storedJob] = await testDb.select({ id: jobs.id }).from(jobs);
+      const [outbox] = await testDb.select().from(notificationOutbox);
+      expect(outbox?.payload).toEqual({ scanRunId: run.id, jobIds: [storedJob?.id] });
+    } finally {
+      await finalizer.close();
+      await observer.close();
+    }
+  });
+
+  it("rejects browser ingestion without writes when stale finalization holds and wins the scan lock", async () => {
+    const source = await createSourceWithCompany(
+      "Browser Finalizer Winner",
+      "standard",
+      "github_actions",
+    );
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "browser-finalizer-wins",
+      runtime: "github_actions",
+      trigger: "schedule",
+      startedAt: new Date(observedAt.getTime() - 21 * 60_000),
+      expectedSources: 1,
+    });
+    await leaseSources(testDb, {
+      runtime: "github_actions",
+      scanRunId: run.id,
+      requestedSourceId: source.id,
+      limit: 1,
+      now: new Date(observedAt.getTime() - 60_000),
+      leaseMs: 120_000,
+    });
+    const input = await createBrowserIngestInput(source, run.id, softwareJob());
+    const accumulatedScan = await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: source.id,
+      adapterType: source.adapterType,
+      startedAt: new Date(observedAt.getTime() - 10_000),
+      finishedAt: new Date(observedAt.getTime() - 9_000),
+      durationMs: 1_000,
+      observedCount: 1,
+      complete: true,
+      status: "healthy",
+      diagnostics: [],
+    });
+    const [accumulatedJob] = await testDb
+      .insert(jobs)
+      .values({
+        sourceId: source.id,
+        companyId: source.company.id,
+        sourceJobId: "accumulated-before-finalizer",
+        canonicalUrl: "https://jobs.example.com/accumulated-before-finalizer",
+        title: "Senior Software Engineer",
+        titleFamily: "software_engineer",
+        matchCategory: "apply_now",
+        remoteStatus: "unknown",
+        contentHash: "accumulated-before-finalizer",
+      })
+      .returning({ id: jobs.id });
+    if (!accumulatedJob) throw new Error("accumulated job was not created");
+    await testDb.insert(jobEvents).values({
+      scanRunId: run.id,
+      sourceScanId: accumulatedScan.id,
+      jobId: accumulatedJob.id,
+      eventType: "discovered",
+      matchCategory: "apply_now",
+      createdAt: observedAt,
+    });
+    const baseline = {
+      sourceScans: await testDb.$count(sourceScans),
+      jobs: await testDb.$count(jobs),
+      jobVersions: await testDb.$count(jobVersions),
+      jobEvents: await testDb.$count(jobEvents),
+    };
+    const ingester = createPeerDatabase();
+    const observer = createPeerDatabase();
+    let lateIngestion!: Promise<unknown>;
+    try {
+      await testDb.transaction(async (tx) => {
+        await finalizeStaleBrowserRunInTransaction(tx, {
+          scanRunId: run.id,
+          now: new Date(observedAt.getTime() + 120_001),
+        });
+        lateIngestion = ingester.transaction((peerTx) =>
+          ingestBrowserScrapeResultInTransaction(peerTx, input),
+        );
+        await waitForBlockedScanQuery(observer);
+      });
+
+      await expect(lateIngestion).rejects.toBeInstanceOf(BrowserIngestionConflictError);
+      await expect(lateIngestion).rejects.toMatchObject({ code: "scan_already_finalized" });
+      const [outbox] = await testDb.select().from(notificationOutbox);
+      expect(outbox?.payload).toEqual({ scanRunId: run.id, jobIds: [accumulatedJob.id] });
+      expect(await testDb.$count(sourceScans)).toBe(baseline.sourceScans);
+      expect(await testDb.$count(jobs)).toBe(baseline.jobs);
+      expect(await testDb.$count(jobVersions)).toBe(baseline.jobVersions);
+      expect(await testDb.$count(jobEvents)).toBe(baseline.jobEvents);
+    } finally {
+      await ingester.close();
+      await observer.close();
+    }
   });
 
   it("creates one job, version, and discovered event", async () => {
@@ -402,6 +684,74 @@ describe("transactional scrape-result ingestion", () => {
     expect(stored.active).toBe(false);
     expect(stored.inactiveAt).toEqual(observedAt);
     expect(await countRows(jobEvents)).toBe(2);
+  });
+
+  it.each(["zero_result_anomaly", "pagination_incomplete"] as const)(
+    "does not reconcile ordinary ingestion when confirmed-empty has %s",
+    async (category) => {
+      await ingestScrapeResult(testDb, firstInput);
+      const suspicious = await createEmptyInput(firstInput.source, {
+        complete: true,
+        emptyResultConfirmed: true,
+      });
+      suspicious.result.diagnostics = [
+        { category, message: "result trust is broken", retryable: false },
+      ];
+
+      await expect(ingestScrapeResult(testDb, suspicious)).resolves.toMatchObject({
+        inactivated: 0,
+      });
+      expect((await getOnlyJob()).active).toBe(true);
+    },
+  );
+
+  it("allows ordinary confirmed-empty reconciliation with only qualification warnings", async () => {
+    await ingestScrapeResult(testDb, firstInput);
+    const warning = await createEmptyInput(firstInput.source, {
+      complete: true,
+      emptyResultConfirmed: true,
+    });
+    warning.result.diagnostics = [
+      {
+        category: "qualification_parse_warning",
+        message: "requirements could not be split",
+        retryable: false,
+      },
+    ];
+
+    await expect(ingestScrapeResult(testDb, warning)).resolves.toMatchObject({ inactivated: 1 });
+    expect((await getOnlyJob()).active).toBe(false);
+  });
+
+  it.each(["zero_result_anomaly", "pagination_incomplete"] as const)(
+    "does not reconcile atomic source-scan ingestion when confirmed-empty has %s",
+    async (category) => {
+      await ingestScrapeResult(testDb, firstInput);
+      const suspicious = await createAtomicEmptyInput(firstInput.source, [
+        { category, message: "result trust is broken", retryable: false },
+      ]);
+
+      await expect(ingestScrapeResultWithSourceScan(testDb, suspicious)).resolves.toMatchObject({
+        summary: { inactivated: 0 },
+      });
+      expect((await getOnlyJob()).active).toBe(true);
+    },
+  );
+
+  it("allows atomic source-scan reconciliation with only qualification warnings", async () => {
+    await ingestScrapeResult(testDb, firstInput);
+    const warning = await createAtomicEmptyInput(firstInput.source, [
+      {
+        category: "qualification_parse_warning",
+        message: "requirements could not be split",
+        retryable: false,
+      },
+    ]);
+
+    await expect(ingestScrapeResultWithSourceScan(testDb, warning)).resolves.toMatchObject({
+      summary: { inactivated: 1 },
+    });
+    expect((await getOnlyJob()).active).toBe(false);
   });
 
   it("deduplicates jobs without source IDs by normalized canonical URL", async () => {

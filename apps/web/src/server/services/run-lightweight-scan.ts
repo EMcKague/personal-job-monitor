@@ -1,6 +1,7 @@
 import type { SourceAdapter } from "@job-monitor/adapters";
 import {
   ScrapeResultSchema,
+  isTrustedScrapeResult,
   scheduleKey,
   type Diagnostic,
   type IngestSummary,
@@ -95,6 +96,7 @@ export type ScanPorts = {
     scanRunId: string;
     status: "complete" | "partial" | "failed";
     finishedAt: Date;
+    expectedSources: number;
     completedSources: number;
     summary: Omit<ScanSummary, "scanRunId" | "skipped">;
   }): Promise<void>;
@@ -217,14 +219,6 @@ function errorDiagnostics(error: unknown): Diagnostic[] {
   return [diagnostic("unexpected_error", "Unexpected scan error")];
 }
 
-function isTrustedResult(result: ScrapeResult): boolean {
-  return (
-    result.complete &&
-    (result.jobs.length > 0 || result.emptyResultConfirmed) &&
-    result.diagnostics.every(({ category }) => category === "qualification_parse_warning")
-  );
-}
-
 function asIncomplete(
   result: ScrapeResult,
   extraDiagnostics: readonly Diagnostic[] = [],
@@ -308,7 +302,7 @@ async function scrapeWithRetry(
         ...parsed.data,
         diagnostics: parsed.data.diagnostics.map(normalizeDiagnostic),
       };
-      if (isTrustedResult(normalized)) return normalized;
+      if (isTrustedScrapeResult(normalized)) return normalized;
       bestPartial = choosePartial(bestPartial, normalized);
       const retryable = normalized.diagnostics.some(({ retryable }) => retryable);
       const nonRetryable = normalized.diagnostics.some(({ category }) =>
@@ -424,7 +418,7 @@ async function collectSourceOutcome(
       ...parsed.data,
       diagnostics: parsed.data.diagnostics.map(normalizeDiagnostic),
     };
-    const trusted = isTrustedResult(normalized);
+    const trusted = isTrustedScrapeResult(normalized);
     const ingestibleResult = trusted ? normalized : asIncomplete(normalized);
     const healthOutcome = healthOutcomeForResult(ingestibleResult, trusted);
     const prepared: SourceOutcome = {
@@ -544,12 +538,14 @@ async function bestEffortFailRun(
   ports: ScanPorts,
   scanRunId: string,
   fallbackTime: Date,
+  expectedSources = 0,
 ): Promise<void> {
   try {
     await ports.completeRun({
       scanRunId,
       status: "failed",
       finishedAt: safeNow(ports, fallbackTime),
+      expectedSources,
       completedSources: 0,
       summary: {
         sourcesSucceeded: 0,
@@ -586,6 +582,7 @@ export async function runLightweightScan(input: RunLightweightScanInput): Promis
     return emptySummary(created.scanRunId, true);
   }
 
+  let expectedSources = 0;
   try {
     const leased = await input.ports.leaseSources({
       runtime: "vercel",
@@ -595,6 +592,7 @@ export async function runLightweightScan(input: RunLightweightScanInput): Promis
       now: input.now,
       leaseMs: SOURCE_LEASE_MS,
     });
+    expectedSources = leased.length;
     const deadlineAt = input.now.getTime() + limits.deadlineMs;
     const limit = pLimit(limits.concurrency);
     const settled = await Promise.allSettled(
@@ -631,12 +629,13 @@ export async function runLightweightScan(input: RunLightweightScanInput): Promis
       scanRunId: created.scanRunId,
       status: runStatus(sourcesSucceeded, sourcesFailed),
       finishedAt: input.ports.now(),
+      expectedSources,
       completedSources: outcomes.length,
       summary,
     });
     return { scanRunId: created.scanRunId, skipped: false, ...summary };
   } catch (error) {
-    await bestEffortFailRun(input.ports, created.scanRunId, input.now);
+    await bestEffortFailRun(input.ports, created.scanRunId, input.now, expectedSources);
     throw error;
   }
 }

@@ -21,8 +21,10 @@ import {
 } from "./company-source-repository";
 import {
   completeScanRun,
+  completeScanRunInTransaction,
   createScanRun,
   finalizeStaleBrowserRun,
+  finalizeStaleBrowserRunInTransaction,
   recordSourceScan,
 } from "./scan-repository";
 import {
@@ -56,6 +58,21 @@ function createPeerDatabase() {
   const url = process.env.TEST_DATABASE_URL;
   if (!url) throw new Error("TEST_DATABASE_URL is required");
   return createDatabase(url);
+}
+
+async function waitForBlockedScanQuery(observer: ReturnType<typeof createDatabase>) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const [row] = await observer.$client<{ blocked: number }[]>`
+      select count(*)::int as blocked
+      from pg_stat_activity
+      where datname = current_database()
+        and wait_event_type = 'Lock'
+        and query like '%scan_runs%'
+    `;
+    if ((row?.blocked ?? 0) > 0) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("timed out waiting for scan row lock contention");
 }
 
 describe("company and source repository", () => {
@@ -434,6 +451,55 @@ describe("source leases", () => {
     }
   });
 
+  it("persists a durable run's leased count immediately and never leases to a terminal run", async () => {
+    const first = await createActiveSource("Durable Lease First");
+    const second = await createActiveSource("Durable Lease Second");
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "durable-lease-history",
+      runtime: "vercel",
+      trigger: "manual",
+      startedAt: noon,
+      expectedSources: 0,
+    });
+
+    await expect(
+      leaseSources(testDb, {
+        runtime: "vercel",
+        scanRunId: run.id,
+        requestedSourceId: first.source.id,
+        limit: 100,
+        now: noon,
+        leaseMs: 300_000,
+      }),
+    ).resolves.toHaveLength(1);
+    const [leasedRun] = await testDb.select().from(scanRuns).where(eq(scanRuns.id, run.id));
+    expect(leasedRun?.expectedSources).toBe(1);
+
+    await completeScanRun(testDb, {
+      id: run.id,
+      status: "failed",
+      finishedAt: noon,
+      expectedSources: 1,
+      completedSources: 0,
+      summary: {},
+    });
+    await expect(
+      leaseSources(testDb, {
+        runtime: "vercel",
+        scanRunId: run.id,
+        requestedSourceId: second.source.id,
+        limit: 100,
+        now: noon,
+        leaseMs: 300_000,
+      }),
+    ).resolves.toEqual([]);
+    const [storedSecond] = await testDb
+      .select()
+      .from(sources)
+      .where(eq(sources.id, second.source.id));
+    expect(storedSecond?.leaseOwner).toBeNull();
+  });
+
   it.each(["paused", "unsupported", "policy_blocked", "cost_blocked"] as const)(
     "does not lease a %s source",
     async (status) => {
@@ -478,7 +544,7 @@ describe("scan repository", () => {
       slot: "12:00",
       localDate: "2026-08-26",
       startedAt: noon,
-      expectedSources: 1,
+      expectedSources: 0,
     };
     const first = await createScanRun(testDb, input);
     const second = await createScanRun(testDb, input);
@@ -486,14 +552,40 @@ describe("scan repository", () => {
       id: first.run.id,
       status: "complete",
       finishedAt: new Date(noon.getTime() + 1_000),
+      expectedSources: 1,
       completedSources: 1,
       summary: { discovered: 2 },
     });
 
     expect(first.created).toBe(true);
     expect(second).toEqual({ created: false, run: first.run });
-    expect(completed.status).toBe("complete");
-    expect(completed.completedSources).toBe(1);
+    expect(completed.finalized).toBe(true);
+    expect(completed.run.status).toBe("complete");
+    expect(completed.run.expectedSources).toBe(1);
+    expect(completed.run.completedSources).toBe(1);
+  });
+
+  it("rejects terminal history whose completed source count exceeds expected sources", async () => {
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "invalid-source-counts",
+      runtime: "vercel",
+      trigger: "manual",
+      startedAt: noon,
+      expectedSources: 0,
+    });
+
+    await expect(
+      completeScanRun(testDb, {
+        id: run.id,
+        status: "complete",
+        finishedAt: noon,
+        expectedSources: 0,
+        completedSources: 1,
+        summary: {},
+      }),
+    ).rejects.toThrow("completedSources");
+    const [stored] = await testDb.select().from(scanRuns).where(eq(scanRuns.id, run.id));
+    expect(stored?.status).toBe("running");
   });
 
   it("records one source scan per run and throws completing an unknown run", async () => {
@@ -527,6 +619,7 @@ describe("scan repository", () => {
         id: randomUUID(),
         status: "failed",
         finishedAt: noon,
+        expectedSources: 0,
         completedSources: 0,
         summary: {},
       }),
@@ -651,6 +744,83 @@ describe("scan repository", () => {
       finalizeStaleBrowserRun(testDb, { scanRunId: noMatches.run.id, now: noon }),
     ).resolves.toEqual({ finalized: true, outboxId: null, jobIds: [] });
     expect(await testDb.select().from(notificationOutbox)).toHaveLength(0);
+  });
+
+  it("preserves normal completion when it holds the scan lock before stale finalization", async () => {
+    const startedAt = new Date(noon.getTime() - 21 * 60_000);
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "normal-completion-wins",
+      runtime: "github_actions",
+      trigger: "schedule",
+      startedAt,
+      expectedSources: 0,
+    });
+    const finalizer = createPeerDatabase();
+    const observer = createPeerDatabase();
+    let staleResult!: ReturnType<typeof finalizeStaleBrowserRun>;
+    try {
+      const normalResult = await testDb.transaction(async (tx) => {
+        const completed = await completeScanRunInTransaction(tx, {
+          id: run.id,
+          status: "complete",
+          finishedAt: noon,
+          expectedSources: 0,
+          completedSources: 0,
+          summary: { winner: "normal" },
+        });
+        staleResult = finalizeStaleBrowserRun(finalizer, { scanRunId: run.id, now: noon });
+        await waitForBlockedScanQuery(observer);
+        return completed;
+      });
+
+      expect(normalResult).toMatchObject({ finalized: true, run: { status: "complete" } });
+      await expect(staleResult).resolves.toEqual({
+        finalized: false,
+        outboxId: null,
+        jobIds: [],
+      });
+    } finally {
+      await finalizer.close();
+      await observer.close();
+    }
+  });
+
+  it("preserves stale partial finalization when it holds the scan lock before normal completion", async () => {
+    const startedAt = new Date(noon.getTime() - 21 * 60_000);
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "stale-finalization-wins",
+      runtime: "github_actions",
+      trigger: "schedule",
+      startedAt,
+      expectedSources: 0,
+    });
+    const completer = createPeerDatabase();
+    const observer = createPeerDatabase();
+    let normalResult!: ReturnType<typeof completeScanRun>;
+    try {
+      await testDb.transaction(async (tx) => {
+        await finalizeStaleBrowserRunInTransaction(tx, { scanRunId: run.id, now: noon });
+        normalResult = completeScanRun(completer, {
+          id: run.id,
+          status: "complete",
+          finishedAt: new Date(noon.getTime() + 1),
+          expectedSources: 0,
+          completedSources: 0,
+          summary: { winner: "normal" },
+        });
+        await waitForBlockedScanQuery(observer);
+      });
+
+      await expect(normalResult).resolves.toMatchObject({
+        finalized: false,
+        run: { status: "partial", summary: { staleFinalized: true } },
+      });
+      const [stored] = await testDb.select().from(scanRuns).where(eq(scanRuns.id, run.id));
+      expect(stored).toMatchObject({ status: "partial", summary: { staleFinalized: true } });
+    } finally {
+      await completer.close();
+      await observer.close();
+    }
   });
 });
 

@@ -83,6 +83,19 @@ export const ScrapeResultSchema = z.object({
   diagnostics: z.array(DiagnosticSchema),
 });
 
+export function isTrustedScrapeResult(result: {
+  complete: boolean;
+  emptyResultConfirmed: boolean;
+  jobs: readonly unknown[];
+  diagnostics: readonly { category: string }[];
+}): boolean {
+  return (
+    result.complete &&
+    (result.jobs.length > 0 || result.emptyResultConfirmed) &&
+    result.diagnostics.every(({ category }) => category === "qualification_parse_warning")
+  );
+}
+
 export const SourceAssignmentSchema = SourceConfigSchema.extend({
   leaseOwner: z.string().min(1),
   budgetMs: z.number().int().positive().max(240_000),

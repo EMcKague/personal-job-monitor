@@ -3,12 +3,13 @@ import {
   IngestSummarySchema,
   ScrapeResultSchema,
   classifyMatch,
+  isTrustedScrapeResult,
   normalizeScrapedJob,
   type IngestSummary,
   type NormalizedJob,
   type ScrapeResult,
 } from "@job-monitor/core";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import type { Database } from "./client";
 import type { SourceWithCompany } from "./company-source-repository";
 import {
@@ -26,7 +27,7 @@ import {
   type NewJobVersion,
 } from "./job-repository";
 import type { RecordSourceScanInput } from "./scan-repository";
-import { sourceScans, sources, type Job, type SourceScan } from "./schema";
+import { scanRuns, sourceScans, sources, type Job, type SourceScan } from "./schema";
 
 export type IngestScrapeResultInput = {
   scanRunId: string;
@@ -42,6 +43,16 @@ export type IngestScrapeResultWithSourceScanInput = Omit<
 > & {
   sourceScan: Omit<RecordSourceScanInput, "scanRunId" | "sourceId">;
 };
+
+export type BrowserIngestionConflictCode =
+  "scan_not_found" | "scan_not_browser" | "scan_already_finalized" | "source_lease_inactive";
+
+export class BrowserIngestionConflictError extends Error {
+  constructor(readonly code: BrowserIngestionConflictCode) {
+    super(`browser ingestion conflict: ${code}`);
+    this.name = "BrowserIngestionConflictError";
+  }
+}
 
 function currentJobValues(input: IngestScrapeResultInput, job: NormalizedJob) {
   const classification = classifyMatch(job.title, input.source.company.kind);
@@ -230,8 +241,7 @@ async function ingestScrapeResultInTransaction(
     observedJobIds.push(stored.id);
   }
 
-  const trustedResult = result.complete && (result.jobs.length > 0 || result.emptyResultConfirmed);
-  if (trustedResult) {
+  if (isTrustedScrapeResult(result)) {
     const missing = await listActiveUnobservedJobs(tx, {
       sourceId: input.source.id,
       observedJobIds,
@@ -269,23 +279,70 @@ export async function ingestScrapeResultWithSourceScan(
   db: Database,
   input: IngestScrapeResultWithSourceScanInput,
 ): Promise<{ sourceScan: SourceScan; summary: IngestSummary }> {
-  return db.transaction(async (tx) => {
-    const [sourceScan] = await tx
-      .insert(sourceScans)
-      .values({
-        ...input.sourceScan,
-        scanRunId: input.scanRunId,
-        sourceId: input.source.id,
-      })
-      .returning();
-    if (!sourceScan) throw new Error(`source scan could not be created: ${input.source.id}`);
-    const summary = await ingestScrapeResultInTransaction(tx, {
+  return db.transaction((tx) => ingestScrapeResultWithSourceScanInTransaction(tx, input));
+}
+
+async function ingestScrapeResultWithSourceScanInTransaction(
+  tx: JobTransaction,
+  input: IngestScrapeResultWithSourceScanInput,
+): Promise<{ sourceScan: SourceScan; summary: IngestSummary }> {
+  const [sourceScan] = await tx
+    .insert(sourceScans)
+    .values({
+      ...input.sourceScan,
       scanRunId: input.scanRunId,
-      sourceScanId: sourceScan.id,
-      source: input.source,
-      result: input.result,
-      observedAt: input.observedAt,
-    });
-    return { sourceScan, summary };
+      sourceId: input.source.id,
+    })
+    .returning();
+  if (!sourceScan) throw new Error(`source scan could not be created: ${input.source.id}`);
+  const summary = await ingestScrapeResultInTransaction(tx, {
+    scanRunId: input.scanRunId,
+    sourceScanId: sourceScan.id,
+    source: input.source,
+    result: input.result,
+    observedAt: input.observedAt,
   });
+  return { sourceScan, summary };
+}
+
+export async function ingestBrowserScrapeResultInTransaction(
+  tx: JobTransaction,
+  input: IngestScrapeResultWithSourceScanInput,
+): Promise<{ sourceScan: SourceScan; summary: IngestSummary }> {
+  const [run] = await tx
+    .select({ runtime: scanRuns.runtime, status: scanRuns.status })
+    .from(scanRuns)
+    .where(eq(scanRuns.id, input.scanRunId))
+    .limit(1)
+    .for("update");
+  if (!run) throw new BrowserIngestionConflictError("scan_not_found");
+  if (run.runtime !== "github_actions") {
+    throw new BrowserIngestionConflictError("scan_not_browser");
+  }
+  if (run.status !== "running") {
+    throw new BrowserIngestionConflictError("scan_already_finalized");
+  }
+
+  const [leased] = await tx
+    .select({ id: sources.id })
+    .from(sources)
+    .where(
+      and(
+        eq(sources.id, input.source.id),
+        eq(sources.leaseOwner, input.scanRunId),
+        gt(sources.leaseExpiresAt, input.observedAt),
+      ),
+    )
+    .limit(1)
+    .for("update");
+  if (!leased) throw new BrowserIngestionConflictError("source_lease_inactive");
+
+  return ingestScrapeResultWithSourceScanInTransaction(tx, input);
+}
+
+export async function ingestBrowserScrapeResultWithSourceScan(
+  db: Database,
+  input: IngestScrapeResultWithSourceScanInput,
+): Promise<{ sourceScan: SourceScan; summary: IngestSummary }> {
+  return db.transaction((tx) => ingestBrowserScrapeResultInTransaction(tx, input));
 }

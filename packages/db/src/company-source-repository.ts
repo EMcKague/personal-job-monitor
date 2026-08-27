@@ -1,7 +1,8 @@
-import { and, eq, inArray, isNull, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import type { Database } from "./client";
 import {
   companies,
+  scanRuns,
   sources,
   type Company,
   type CompanyKind,
@@ -185,6 +186,14 @@ export async function leaseSources(
 ): Promise<SourceWithCompany[]> {
   if (input.limit <= 0 || input.leaseMs <= 0) return [];
   return db.transaction(async (tx) => {
+    const [durableRun] = await tx
+      .select({ status: scanRuns.status })
+      .from(scanRuns)
+      .where(eq(scanRuns.id, input.scanRunId))
+      .limit(1)
+      .for("update");
+    if (durableRun && durableRun.status !== "running") return [];
+
     const conditions = [
       eq(sources.runtime, input.runtime),
       eq(sources.active, true),
@@ -202,17 +211,29 @@ export async function leaseSources(
       .orderBy(sources.createdAt, sources.id)
       .limit(input.requestedSourceId === undefined ? input.limit : 1)
       .for("update", { skipLocked: true });
-    if (selected.length === 0) return [];
-
     const ids = selected.map(({ id }) => id);
-    await tx
-      .update(sources)
-      .set({
-        leaseOwner: input.scanRunId,
-        leaseExpiresAt: new Date(input.now.getTime() + input.leaseMs),
-        updatedAt: input.now,
-      })
-      .where(inArray(sources.id, ids));
+    if (ids.length > 0) {
+      await tx
+        .update(sources)
+        .set({
+          leaseOwner: input.scanRunId,
+          leaseExpiresAt: new Date(input.now.getTime() + input.leaseMs),
+          updatedAt: input.now,
+        })
+        .where(inArray(sources.id, ids));
+    }
+    if (durableRun) {
+      const [owned] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(sources)
+        .where(and(eq(sources.leaseOwner, input.scanRunId), gt(sources.leaseExpiresAt, input.now)));
+      await tx
+        .update(scanRuns)
+        .set({ expectedSources: owned?.count ?? 0 })
+        .where(and(eq(scanRuns.id, input.scanRunId), eq(scanRuns.status, "running")));
+    }
+    if (ids.length === 0) return [];
+
     const rows = await tx
       .select({ source: sources, company: companies })
       .from(sources)

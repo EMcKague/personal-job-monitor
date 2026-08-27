@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, eq, gt, lte } from "drizzle-orm";
 import type { Database } from "./client";
+import type { JobTransaction } from "./job-repository";
 import {
   scanRuns,
   jobEvents,
@@ -44,6 +45,7 @@ export type CompleteScanRunInput = {
   id: string;
   status: Exclude<ScanStatus, "running">;
   finishedAt: Date;
+  expectedSources: number;
   completedSources: number;
   summary: Record<string, unknown>;
 };
@@ -103,19 +105,42 @@ export async function recordSourceScan(
   return existing;
 }
 
-export async function completeScanRun(db: Database, input: CompleteScanRunInput): Promise<ScanRun> {
-  const [completed] = await db
+export async function completeScanRun(
+  db: Database,
+  input: CompleteScanRunInput,
+): Promise<{ finalized: boolean; run: ScanRun }> {
+  return db.transaction((tx) => completeScanRunInTransaction(tx, input));
+}
+
+export async function completeScanRunInTransaction(
+  tx: JobTransaction,
+  input: CompleteScanRunInput,
+): Promise<{ finalized: boolean; run: ScanRun }> {
+  if (
+    !Number.isInteger(input.expectedSources) ||
+    input.expectedSources < 0 ||
+    !Number.isInteger(input.completedSources) ||
+    input.completedSources < 0 ||
+    input.completedSources > input.expectedSources
+  ) {
+    throw new Error("completedSources must be between zero and expectedSources");
+  }
+  const [completed] = await tx
     .update(scanRuns)
     .set({
       status: input.status,
       finishedAt: input.finishedAt,
+      expectedSources: input.expectedSources,
       completedSources: input.completedSources,
       summary: input.summary,
     })
-    .where(eq(scanRuns.id, input.id))
+    .where(and(eq(scanRuns.id, input.id), eq(scanRuns.status, "running")))
     .returning();
-  if (!completed) throw new Error(`scan run not found: ${input.id}`);
-  return completed;
+  if (completed) return { finalized: true, run: completed };
+
+  const [existing] = await tx.select().from(scanRuns).where(eq(scanRuns.id, input.id)).limit(1);
+  if (!existing) throw new Error(`scan run not found: ${input.id}`);
+  return { finalized: false, run: existing };
 }
 
 export async function listStaleBrowserRunIds(db: Database, now: Date): Promise<string[]> {
@@ -138,77 +163,82 @@ export async function finalizeStaleBrowserRun(
   db: Database,
   input: { scanRunId: string; now: Date },
 ): Promise<{ finalized: boolean; outboxId: string | null; jobIds: string[] }> {
-  return db.transaction(async (tx) => {
-    const [run] = await tx
-      .select()
-      .from(scanRuns)
-      .where(eq(scanRuns.id, input.scanRunId))
-      .limit(1)
-      .for("update");
-    if (
-      !run ||
-      run.runtime !== "github_actions" ||
-      run.status !== "running" ||
-      run.startedAt.getTime() + BROWSER_WORKFLOW_DEADLINE_MS > input.now.getTime()
-    ) {
-      return { finalized: false, outboxId: null, jobIds: [] };
-    }
+  return db.transaction((tx) => finalizeStaleBrowserRunInTransaction(tx, input));
+}
 
-    const [liveLease] = await tx
-      .select({ id: sources.id })
-      .from(sources)
-      .where(and(eq(sources.leaseOwner, run.id), gt(sources.leaseExpiresAt, input.now)))
+export async function finalizeStaleBrowserRunInTransaction(
+  tx: JobTransaction,
+  input: { scanRunId: string; now: Date },
+): Promise<{ finalized: boolean; outboxId: string | null; jobIds: string[] }> {
+  const [run] = await tx
+    .select()
+    .from(scanRuns)
+    .where(eq(scanRuns.id, input.scanRunId))
+    .limit(1)
+    .for("update");
+  if (
+    !run ||
+    run.runtime !== "github_actions" ||
+    run.status !== "running" ||
+    run.startedAt.getTime() + BROWSER_WORKFLOW_DEADLINE_MS > input.now.getTime()
+  ) {
+    return { finalized: false, outboxId: null, jobIds: [] };
+  }
+
+  const [liveLease] = await tx
+    .select({ id: sources.id })
+    .from(sources)
+    .where(and(eq(sources.leaseOwner, run.id), gt(sources.leaseExpiresAt, input.now)))
+    .limit(1);
+  if (liveLease) return { finalized: false, outboxId: null, jobIds: [] };
+
+  const discovered = await tx
+    .select({ jobId: jobEvents.jobId })
+    .from(jobEvents)
+    .where(
+      and(
+        eq(jobEvents.scanRunId, run.id),
+        eq(jobEvents.eventType, "discovered"),
+        eq(jobEvents.matchCategory, "apply_now"),
+      ),
+    )
+    .orderBy(jobEvents.jobId);
+  const jobIds = [...new Set(discovered.map(({ jobId }) => jobId))].sort();
+
+  const [completed] = await tx
+    .update(scanRuns)
+    .set({
+      status: "partial",
+      finishedAt: input.now,
+      summary: { ...run.summary, newApplyNowJobIds: jobIds, staleFinalized: true },
+    })
+    .where(and(eq(scanRuns.id, run.id), eq(scanRuns.status, "running")))
+    .returning({ id: scanRuns.id });
+  if (!completed) return { finalized: false, outboxId: null, jobIds: [] };
+
+  if (jobIds.length === 0) return { finalized: true, outboxId: null, jobIds };
+  const digest = createHash("sha256").update(jobIds.join(",")).digest("hex");
+  const idempotencyKey = `immediate:${run.id}:${digest}`;
+  const [outbox] = await tx
+    .insert(notificationOutbox)
+    .values({
+      type: "immediate",
+      idempotencyKey,
+      payload: { scanRunId: run.id, jobIds },
+      nextAttemptAt: input.now,
+      createdAt: input.now,
+      updatedAt: input.now,
+    })
+    .onConflictDoNothing({ target: notificationOutbox.idempotencyKey })
+    .returning({ id: notificationOutbox.id });
+  if (!outbox) {
+    const [existing] = await tx
+      .select({ id: notificationOutbox.id })
+      .from(notificationOutbox)
+      .where(eq(notificationOutbox.idempotencyKey, idempotencyKey))
       .limit(1);
-    if (liveLease) return { finalized: false, outboxId: null, jobIds: [] };
-
-    const discovered = await tx
-      .select({ jobId: jobEvents.jobId })
-      .from(jobEvents)
-      .where(
-        and(
-          eq(jobEvents.scanRunId, run.id),
-          eq(jobEvents.eventType, "discovered"),
-          eq(jobEvents.matchCategory, "apply_now"),
-        ),
-      )
-      .orderBy(jobEvents.jobId);
-    const jobIds = [...new Set(discovered.map(({ jobId }) => jobId))].sort();
-
-    const [completed] = await tx
-      .update(scanRuns)
-      .set({
-        status: "partial",
-        finishedAt: input.now,
-        summary: { ...run.summary, newApplyNowJobIds: jobIds, staleFinalized: true },
-      })
-      .where(and(eq(scanRuns.id, run.id), eq(scanRuns.status, "running")))
-      .returning({ id: scanRuns.id });
-    if (!completed) return { finalized: false, outboxId: null, jobIds: [] };
-
-    if (jobIds.length === 0) return { finalized: true, outboxId: null, jobIds };
-    const digest = createHash("sha256").update(jobIds.join(",")).digest("hex");
-    const idempotencyKey = `immediate:${run.id}:${digest}`;
-    const [outbox] = await tx
-      .insert(notificationOutbox)
-      .values({
-        type: "immediate",
-        idempotencyKey,
-        payload: { scanRunId: run.id, jobIds },
-        nextAttemptAt: input.now,
-        createdAt: input.now,
-        updatedAt: input.now,
-      })
-      .onConflictDoNothing({ target: notificationOutbox.idempotencyKey })
-      .returning({ id: notificationOutbox.id });
-    if (!outbox) {
-      const [existing] = await tx
-        .select({ id: notificationOutbox.id })
-        .from(notificationOutbox)
-        .where(eq(notificationOutbox.idempotencyKey, idempotencyKey))
-        .limit(1);
-      if (!existing) throw new Error(`stale-run outbox could not be reloaded: ${run.id}`);
-      return { finalized: true, outboxId: existing.id, jobIds };
-    }
-    return { finalized: true, outboxId: outbox.id, jobIds };
-  });
+    if (!existing) throw new Error(`stale-run outbox could not be reloaded: ${run.id}`);
+    return { finalized: true, outboxId: existing.id, jobIds };
+  }
+  return { finalized: true, outboxId: outbox.id, jobIds };
 }
