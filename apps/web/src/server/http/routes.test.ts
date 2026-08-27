@@ -129,6 +129,51 @@ function post(path: string, body: unknown, secret = SCRAPER_SECRET): Request {
   });
 }
 
+function streamedPost(
+  path: string,
+  chunks: Uint8Array[],
+  options: {
+    secret?: string;
+    contentLength?: string;
+    cancelThrows?: boolean;
+    errorAfterChunks?: number;
+  } = {},
+): { request: Request; state: { pulls: number; cancels: number } } {
+  const state = { pulls: 0, cancels: 0 };
+  let index = 0;
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        state.pulls += 1;
+        if (options.errorAfterChunks === index) {
+          controller.error(new Error("stream read failed"));
+          return;
+        }
+        const chunk = chunks[index++];
+        if (chunk) controller.enqueue(chunk);
+        else controller.close();
+      },
+      cancel() {
+        state.cancels += 1;
+        if (options.cancelThrows) throw new Error("stream cancellation failed");
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${options.secret ?? SCRAPER_SECRET}`,
+    "content-type": "application/json",
+  };
+  if (options.contentLength !== undefined) headers["content-length"] = options.contentLength;
+  const request = new Request(`https://monitor.example.com${path}`, {
+    method: "POST",
+    headers,
+    body,
+    duplex: "half",
+  } as RequestInit & { duplex: "half" });
+  return { request, state };
+}
+
 function cron(path: string, secret = CRON_SECRET): Request {
   return new Request(`https://monitor.example.com${path}`, {
     headers: { authorization: `Bearer ${secret}` },
@@ -158,6 +203,7 @@ function sourceDependencies(
       }),
     }),
     leaseSources: async () => [source()],
+    replaySources: async () => [],
     ...overrides,
   };
 }
@@ -168,14 +214,7 @@ function ingestDependencies(
   return {
     secret: SCRAPER_SECRET,
     now: () => new Date("2026-08-26T12:00:03.000Z"),
-    findSource: async () => source(),
-    ingestBrowserResult: async () => ({
-      sourceScan: { id: "50000000-0000-4000-8000-000000000001" },
-      summary: ingestSummary,
-    }),
-    recordSourceScan: async () => ({ id: "50000000-0000-4000-8000-000000000001" }),
-    updateSource: async (_id, patch) => source(patch),
-    releaseSourceLease: async () => undefined,
+    processBrowserResult: async () => ingestSummary,
     ...overrides,
   };
 }
@@ -253,6 +292,128 @@ describe("scraper route authorization and validation", () => {
     expect(await responseJson(response)).toEqual({
       error: { code: "invalid_request", message: "Invalid request" },
     });
+  });
+});
+
+describe("bounded request body streaming", () => {
+  const encoder = new TextEncoder();
+  const smallLimit = 64 * 1024;
+
+  it.each([
+    ["without Content-Length", undefined],
+    ["with a lying small Content-Length", "2"],
+  ])("cancels immediately when a chunked small-route body overflows %s", async (_label, length) => {
+    const createScanRun = vi.fn(sourceDependencies().createScanRun);
+    const handler = createScraperSourcesHandler(sourceDependencies({ createScanRun }));
+    const streamed = streamedPost(
+      "/api/internal/scraper/sources",
+      [new Uint8Array(40 * 1024).fill(0x20), new Uint8Array(30 * 1024).fill(0x20)],
+      { ...(length === undefined ? {} : { contentLength: length }) },
+    );
+
+    const response = await handler(streamed.request);
+
+    expect(response.status).toBe(400);
+    expect(streamed.state).toEqual({ pulls: 2, cancels: 1 });
+    expect(createScanRun).not.toHaveBeenCalled();
+  });
+
+  it("counts multibyte UTF-8 chunks by raw bytes and cancels before parsing", async () => {
+    const body = encoder.encode(JSON.stringify({ trigger: "manual", padding: "é".repeat(35_000) }));
+    expect(body.byteLength).toBeGreaterThan(smallLimit);
+    const handler = createScraperSourcesHandler(sourceDependencies());
+    const streamed = streamedPost("/api/internal/scraper/sources", [body]);
+
+    const response = await handler(streamed.request);
+
+    expect(response.status).toBe(400);
+    expect(streamed.state.cancels).toBe(1);
+  });
+
+  it("accepts a valid JSON request at the exact raw-byte boundary", async () => {
+    const json = encoder.encode(JSON.stringify({ trigger: "manual" }));
+    const body = new Uint8Array(smallLimit).fill(0x20);
+    body.set(json);
+    const handler = createScraperSourcesHandler(
+      sourceDependencies({ leaseSources: async () => [] }),
+    );
+    const streamed = streamedPost("/api/internal/scraper/sources", [body], {
+      contentLength: String(smallLimit),
+    });
+
+    const response = await handler(streamed.request);
+
+    expect(response.status).toBe(200);
+    expect(await responseJson(response)).toEqual({ scanRunId: RUN_ID, sources: [] });
+    expect(streamed.state.cancels).toBe(0);
+  });
+
+  it.each([
+    ["invalid UTF-8", new Uint8Array([0x7b, 0x80, 0x7d])],
+    ["invalid JSON", encoder.encode("{not-json")],
+  ])("returns a safe 400 for %s within the limit", async (_label, body) => {
+    const handler = createScraperSourcesHandler(sourceDependencies());
+    const streamed = streamedPost("/api/internal/scraper/sources", [body]);
+
+    const response = await handler(streamed.request);
+
+    expect(response.status).toBe(400);
+    expect(await responseJson(response)).toEqual({
+      error: { code: "invalid_request", message: "Invalid request" },
+    });
+  });
+
+  it("maps a stream read error to a safe 400", async () => {
+    const handler = createScraperSourcesHandler(sourceDependencies());
+    const streamed = streamedPost("/api/internal/scraper/sources", [], { errorAfterChunks: 0 });
+
+    const response = await handler(streamed.request);
+
+    expect(response.status).toBe(400);
+    expect(await responseJson(response)).toEqual({
+      error: { code: "invalid_request", message: "Invalid request" },
+    });
+  });
+
+  it("keeps overflow a safe 400 when stream cancellation itself rejects", async () => {
+    const handler = createScraperSourcesHandler(sourceDependencies());
+    const streamed = streamedPost(
+      "/api/internal/scraper/sources",
+      [new Uint8Array(smallLimit + 1).fill(0x20)],
+      { cancelThrows: true },
+    );
+
+    const response = await handler(streamed.request);
+
+    expect(response.status).toBe(400);
+    expect(streamed.state.cancels).toBe(1);
+  });
+
+  it("uses the 10 MiB ingest limit and cancels on the first overflowing chunk", async () => {
+    const handler = createScraperIngestHandler(ingestDependencies());
+    const streamed = streamedPost("/api/internal/scraper/ingest", [
+      new Uint8Array(6 * 1024 * 1024).fill(0x20),
+      new Uint8Array(5 * 1024 * 1024).fill(0x20),
+    ]);
+
+    const response = await handler(streamed.request);
+
+    expect(response.status).toBe(400);
+    expect(streamed.state).toEqual({ pulls: 2, cancels: 1 });
+  });
+
+  it("authorizes before accessing the request stream", async () => {
+    const handler = createScraperSourcesHandler(sourceDependencies());
+    const streamed = streamedPost(
+      "/api/internal/scraper/sources",
+      [encoder.encode(JSON.stringify({ trigger: "manual" }))],
+      { secret: "wrong-secret" },
+    );
+
+    const response = await handler(streamed.request);
+
+    expect(response.status).toBe(401);
+    expect(streamed.state).toEqual({ pulls: 0, cancels: 0 });
   });
 });
 
@@ -346,6 +507,52 @@ describe("POST /api/internal/scraper/sources", () => {
     expect(keys).not.toContain("morning-scan:2026-08-26");
   });
 
+  it("replays only the existing run's outstanding assignments after a lost scheduled response", async () => {
+    const leaseSources = vi.fn(async () => [source({ id: OTHER_SOURCE_ID })]);
+    const replaySources = vi.fn(async () => [source()]);
+    const handler = createScraperSourcesHandler(
+      sourceDependencies({
+        createScanRun: async (input) => ({
+          created: false,
+          run: scanRun({ idempotencyKey: input.idempotencyKey }),
+        }),
+        leaseSources,
+        replaySources,
+      }),
+    );
+
+    const response = await handler(
+      post("/api/internal/scraper/sources", {
+        trigger: "schedule",
+        requestedSourceId: SOURCE_ID,
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await responseJson(response)).toEqual({
+      scanRunId: RUN_ID,
+      sources: [
+        {
+          id: SOURCE_ID,
+          name: "Acme browser board",
+          url: "https://careers.example.com/jobs",
+          adapterType: "playwright",
+          adapterConfig: { itemSelector: ".job" },
+          leaseOwner: RUN_ID,
+          budgetMs: 240_000,
+        },
+      ],
+    });
+    expect(leaseSources).not.toHaveBeenCalled();
+    expect(replaySources).toHaveBeenCalledWith({
+      scanRunId: RUN_ID,
+      requestedSourceId: SOURCE_ID,
+      limit: 100,
+      now: morning,
+      leaseMs: 300_000,
+    });
+  });
+
   it("rejects a scheduled assignment outside a live Denver scan slot", async () => {
     const createScanRun = vi.fn(sourceDependencies().createScanRun);
     const handler = createScraperSourcesHandler(
@@ -363,122 +570,35 @@ describe("POST /api/internal/scraper/sources", () => {
 });
 
 describe("POST /api/internal/scraper/ingest", () => {
-  it("atomically ingests a trusted result, applies health, releases its fenced lease, and projects the summary", async () => {
-    const order: string[] = [];
-    const ingested: unknown[] = [];
-    const updates: unknown[] = [];
-    const handler = createScraperIngestHandler(
-      ingestDependencies({
-        findSource: async () => {
-          order.push("find");
-          return source();
-        },
-        ingestBrowserResult: async (input) => {
-          order.push("ingest");
-          ingested.push(input);
-          return { sourceScan: { id: "scan" }, summary: ingestSummary };
-        },
-        updateSource: async (id, patch) => {
-          order.push("health");
-          updates.push({ id, patch });
-          return source(patch);
-        },
-        releaseSourceLease: async (sourceId, owner) => {
-          order.push("release");
-          expect({ sourceId, owner }).toEqual({ sourceId: SOURCE_ID, owner: RUN_ID });
-        },
-      }),
-    );
-
-    const response = await handler(
-      post("/api/internal/scraper/ingest", {
-        scanRunId: RUN_ID,
-        sourceId: SOURCE_ID,
-        result: scrapeResult(),
-      }),
-    );
-
-    expect(response.status).toBe(200);
-    expect(await responseJson(response)).toEqual({ accepted: true, summary: ingestSummary });
-    expect(order).toEqual(["find", "ingest", "health", "release"]);
-    expect(ingested[0]).toMatchObject({
-      scanRunId: RUN_ID,
-      source: { id: SOURCE_ID },
-      observedAt: new Date("2026-08-26T12:00:03.000Z"),
-      sourceScan: {
-        adapterType: "playwright",
-        durationMs: 1_000,
-        observedCount: 0,
-        complete: true,
-        status: "healthy",
-        diagnostics: [],
-      },
-    });
-    expect(updates).toEqual([
-      {
-        id: SOURCE_ID,
-        patch: {
-          status: "healthy",
-          consecutiveFailures: 0,
-          consecutiveBudgetFailures: 0,
-          lastAttemptedAt: new Date("2026-08-26T12:00:01.000Z"),
-          lastSucceededAt: new Date("2026-08-26T12:00:03.000Z"),
-          lastJobCount: 0,
-        },
-      },
-    ]);
-  });
-
-  it("treats a payload-invalid partial as a terminal warning and still releases the lease", async () => {
-    const updates: unknown[] = [];
-    const releases: string[] = [];
-    const result = scrapeResult({
-      complete: false,
-      emptyResultConfirmed: false,
-      diagnostics: [
-        { category: "payload_invalid", message: "Adapter output was partial", retryable: false },
-      ],
-    });
-    const handler = createScraperIngestHandler(
-      ingestDependencies({
-        ingestBrowserResult: async (input) => {
-          expect(input.sourceScan).toMatchObject({ complete: false, status: "warning" });
-          return { sourceScan: { id: "scan" }, summary: ingestSummary };
-        },
-        updateSource: async (id, patch) => {
-          updates.push({ id, patch });
-          return source(patch);
-        },
-        releaseSourceLease: async (id) => {
-          releases.push(id);
-        },
-      }),
-    );
+  it("delegates the validated result to one atomic production boundary", async () => {
+    const processBrowserResult = vi.fn(async () => ingestSummary);
+    const handler = createScraperIngestHandler({
+      secret: SCRAPER_SECRET,
+      now: () => new Date("2026-08-26T12:00:03.000Z"),
+      processBrowserResult,
+    } as unknown as ScraperIngestDependencies);
+    const result = scrapeResult();
 
     const response = await handler(
       post("/api/internal/scraper/ingest", { scanRunId: RUN_ID, sourceId: SOURCE_ID, result }),
     );
 
     expect(response.status).toBe(200);
-    expect(updates[0]).toMatchObject({
-      patch: { status: "warning", consecutiveFailures: 1, consecutiveBudgetFailures: 0 },
+    expect(await responseJson(response)).toEqual({ accepted: true, summary: ingestSummary });
+    expect(processBrowserResult).toHaveBeenCalledOnce();
+    expect(processBrowserResult).toHaveBeenCalledWith({
+      scanRunId: RUN_ID,
+      sourceId: SOURCE_ID,
+      result,
+      observedAt: new Date("2026-08-26T12:00:03.000Z"),
     });
-    expect(updates[0]).not.toHaveProperty("patch.lastSucceededAt");
-    expect(releases).toEqual([SOURCE_ID]);
   });
 
-  it("maps an authoritative inactive-lease ingestion conflict to 409 without mutating source state", async () => {
-    const updateSource = vi.fn(ingestDependencies().updateSource);
-    const releaseSourceLease = vi.fn(ingestDependencies().releaseSourceLease);
-    const handler = createScraperIngestHandler(
-      ingestDependencies({
-        ingestBrowserResult: async () => {
-          throw new BrowserIngestionConflictError("source_lease_inactive");
-        },
-        updateSource,
-        releaseSourceLease,
-      }),
-    );
+  it("maps an authoritative inactive-lease ingestion conflict to 409", async () => {
+    const processBrowserResult = vi.fn(async () => {
+      throw new BrowserIngestionConflictError("source_lease_inactive");
+    });
+    const handler = createScraperIngestHandler(ingestDependencies({ processBrowserResult }));
 
     const response = await handler(
       post("/api/internal/scraper/ingest", {
@@ -492,33 +612,14 @@ describe("POST /api/internal/scraper/ingest", () => {
     expect(await responseJson(response)).toEqual({
       error: { code: "conflict", message: "Request conflicts with current state" },
     });
-    expect(updateSource).not.toHaveBeenCalled();
-    expect(releaseSourceLease).not.toHaveBeenCalled();
+    expect(processBrowserResult).toHaveBeenCalledOnce();
   });
 
-  it("records a safe terminal failure after atomic ingestion rollback, updates health, and releases", async () => {
-    const order: string[] = [];
-    const fallbackScans: unknown[] = [];
-    const handler = createScraperIngestHandler(
-      ingestDependencies({
-        ingestBrowserResult: async () => {
-          order.push("ingest");
-          throw new Error("database detail that must remain private");
-        },
-        recordSourceScan: async (input) => {
-          order.push("fallback-scan");
-          fallbackScans.push(input);
-          return { id: "fallback" };
-        },
-        updateSource: async (_id, patch) => {
-          order.push("health");
-          return source(patch);
-        },
-        releaseSourceLease: async () => {
-          order.push("release");
-        },
-      }),
-    );
+  it("does not expose an atomic ingestion failure", async () => {
+    const processBrowserResult = vi.fn(async () => {
+      throw new Error("database detail that must remain private");
+    });
+    const handler = createScraperIngestHandler(ingestDependencies({ processBrowserResult }));
 
     const response = await handler(
       post("/api/internal/scraper/ingest", {
@@ -532,19 +633,12 @@ describe("POST /api/internal/scraper/ingest", () => {
     expect(await responseJson(response)).toEqual({
       error: { code: "internal_error", message: "Internal server error" },
     });
-    expect(order).toEqual(["ingest", "fallback-scan", "health", "release"]);
-    expect(fallbackScans[0]).toMatchObject({
-      scanRunId: RUN_ID,
-      sourceId: SOURCE_ID,
-      complete: false,
-      status: "warning",
-      diagnostics: [{ category: "unexpected_error", message: "Browser ingestion failed" }],
-    });
+    expect(processBrowserResult).toHaveBeenCalledOnce();
   });
 
-  it("rejects mismatched envelope and result source IDs before repository access", async () => {
-    const findSource = vi.fn(ingestDependencies().findSource);
-    const handler = createScraperIngestHandler(ingestDependencies({ findSource }));
+  it("rejects mismatched envelope and result source IDs before the atomic boundary", async () => {
+    const processBrowserResult = vi.fn(ingestDependencies().processBrowserResult);
+    const handler = createScraperIngestHandler(ingestDependencies({ processBrowserResult }));
 
     const response = await handler(
       post("/api/internal/scraper/ingest", {
@@ -555,7 +649,7 @@ describe("POST /api/internal/scraper/ingest", () => {
     );
 
     expect(response.status).toBe(400);
-    expect(findSource).not.toHaveBeenCalled();
+    expect(processBrowserResult).not.toHaveBeenCalled();
   });
 });
 
@@ -645,6 +739,7 @@ function lightweightDependencies(
       newGoalJobIds: [],
       slot: input.slot,
     }),
+    isScanRunTerminal: async () => true,
     finalizeImmediateBatch: async () => undefined,
     processNotificationOutbox: async () => ({ claimed: 1, delivered: 1, failed: 0 }),
     ...overrides,
@@ -799,6 +894,135 @@ describe("protected cron routes", () => {
     expect(response.status).toBe(200);
     expect(order).toEqual(["stale", "scan", "immediate", "outbox"]);
     expect(slots).toEqual(["evening-scan"]);
+  });
+
+  it("repairs a terminal duplicate by finalizing its immediate batch before outbox processing", async () => {
+    const order: string[] = [];
+    const handler = createLightweightCronHandler(
+      lightweightDependencies({
+        runLightweightScan: async () => {
+          order.push("scan");
+          return {
+            scanRunId: RUN_ID,
+            skipped: true,
+            sourcesSucceeded: 0,
+            sourcesFailed: 0,
+            newApplyNowJobIds: [],
+            newGoalJobIds: [],
+          };
+        },
+        isScanRunTerminal: async (scanRunId: string) => {
+          order.push(`status:${scanRunId}`);
+          return true;
+        },
+        finalizeImmediateBatch: async (scanRunId) => {
+          order.push(`immediate:${scanRunId}`);
+        },
+        processNotificationOutbox: async () => {
+          order.push("outbox");
+          return { claimed: 1, delivered: 1, failed: 0 };
+        },
+      } as Partial<LightweightCronDependencies>),
+    );
+
+    const response = await handler(cron("/api/cron/scan-lightweight"));
+
+    expect(response.status).toBe(200);
+    expect(order).toEqual(["scan", `status:${RUN_ID}`, `immediate:${RUN_ID}`, "outbox"]);
+  });
+
+  it("does not finalize a still-running duplicate with partial events", async () => {
+    const isScanRunTerminal = vi.fn(async () => false);
+    const finalizeImmediateBatch = vi.fn(async () => undefined);
+    const processNotificationOutbox = vi.fn(async () => ({
+      claimed: 0,
+      delivered: 0,
+      failed: 0,
+    }));
+    const handler = createLightweightCronHandler(
+      lightweightDependencies({
+        runLightweightScan: async () => ({
+          scanRunId: RUN_ID,
+          skipped: true,
+          sourcesSucceeded: 1,
+          sourcesFailed: 0,
+          newApplyNowJobIds: [JOB_ID],
+          newGoalJobIds: [],
+        }),
+        isScanRunTerminal,
+        finalizeImmediateBatch,
+        processNotificationOutbox,
+      } as Partial<LightweightCronDependencies>),
+    );
+
+    const response = await handler(cron("/api/cron/scan-lightweight"));
+
+    expect(response.status).toBe(200);
+    expect(isScanRunTerminal).toHaveBeenCalledWith(RUN_ID);
+    expect(finalizeImmediateBatch).not.toHaveBeenCalled();
+    expect(processNotificationOutbox).toHaveBeenCalledOnce();
+  });
+
+  it("treats an empty terminal duplicate as an idempotent finalization no-op", async () => {
+    const finalizeImmediateBatch = vi.fn(async () => undefined);
+    const handler = createLightweightCronHandler(
+      lightweightDependencies({
+        runLightweightScan: async () => ({
+          scanRunId: RUN_ID,
+          skipped: true,
+          sourcesSucceeded: 0,
+          sourcesFailed: 0,
+          newApplyNowJobIds: [],
+          newGoalJobIds: [],
+        }),
+        isScanRunTerminal: async () => true,
+        finalizeImmediateBatch,
+        processNotificationOutbox: async () => ({ claimed: 0, delivered: 0, failed: 0 }),
+      } as Partial<LightweightCronDependencies>),
+    );
+
+    const response = await handler(cron("/api/cron/scan-lightweight"));
+
+    expect(response.status).toBe(200);
+    expect(finalizeImmediateBatch).toHaveBeenCalledWith(RUN_ID);
+    expect(await responseJson(response)).toMatchObject({
+      skipped: true,
+      notifications: { claimed: 0, delivered: 0, failed: 0 },
+    });
+  });
+
+  it("does not process outbox before terminal batch finalization succeeds and repairs on retry", async () => {
+    const order: string[] = [];
+    let attempts = 0;
+    const handler = createLightweightCronHandler(
+      lightweightDependencies({
+        runLightweightScan: async () => ({
+          scanRunId: RUN_ID,
+          skipped: true,
+          sourcesSucceeded: 0,
+          sourcesFailed: 0,
+          newApplyNowJobIds: [],
+          newGoalJobIds: [],
+        }),
+        isScanRunTerminal: async () => true,
+        finalizeImmediateBatch: async () => {
+          order.push("immediate");
+          attempts += 1;
+          if (attempts === 1) throw new Error("outbox materialization failed");
+        },
+        processNotificationOutbox: async () => {
+          order.push("outbox");
+          return { claimed: 1, delivered: 1, failed: 0 };
+        },
+      } as Partial<LightweightCronDependencies>),
+    );
+
+    const first = await handler(cron("/api/cron/scan-lightweight"));
+    const retry = await handler(cron("/api/cron/scan-lightweight"));
+
+    expect(first.status).toBe(500);
+    expect(retry.status).toBe(200);
+    expect(order).toEqual(["immediate", "immediate", "outbox"]);
   });
 
   it("finalizes stale browser runs before queueing the digest and processing the outbox", async () => {

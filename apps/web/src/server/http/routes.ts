@@ -6,26 +6,19 @@ import {
   BrowserIngestResponseSchema,
   BrowserSourcesRequestSchema,
   isDenverSlot,
-  isTrustedScrapeResult,
   scheduleKey,
-  type Diagnostic,
   type IngestSummary,
-  type ScrapeResult,
   type SourceAssignment,
 } from "@job-monitor/core";
 import {
   BrowserIngestionConflictError,
   type CreateScanRunInput,
-  type IngestScrapeResultWithSourceScanInput,
-  type RecordSourceScanInput,
   type ScanRun,
-  type Source,
   type SourceWithCompany,
-  type UpdateSourceInput,
 } from "@job-monitor/db";
+import type { BrowserIngestionInput } from "../services/browser-ingestion";
 import type { OutboxProcessSummary } from "../services/notifications";
 import type { ScanSummary } from "../services/run-lightweight-scan";
-import { nextSourceHealth, type SourceHealthUpdate } from "../services/source-health";
 import { requireBearer } from "./authorization";
 import {
   InvalidRequestError,
@@ -44,26 +37,74 @@ type SafeSchema<T> = {
   safeParse(input: unknown): { success: true; data: T } | { success: false };
 };
 
-async function parseBody<T>(request: Request, schema: SafeSchema<T>, limit: number): Promise<T> {
+async function cancelBody(body: ReadableStream<Uint8Array> | null): Promise<void> {
+  if (!body) return;
+  try {
+    await body.cancel();
+  } catch {
+    // Rejection does not change the safe invalid-request result.
+  }
+}
+
+async function cancelReader(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> {
+  try {
+    await reader.cancel();
+  } catch {
+    // Rejection does not change the safe invalid-request result.
+  }
+}
+
+async function readBoundedBody(request: Request, limit: number): Promise<Uint8Array> {
   const declaredLength = request.headers.get("content-length");
   if (declaredLength !== null) {
+    if (!/^\d+$/.test(declaredLength)) {
+      await cancelBody(request.body);
+      throw new InvalidRequestError();
+    }
     const length = Number(declaredLength);
     if (!Number.isSafeInteger(length) || length < 0 || length > limit) {
+      await cancelBody(request.body);
       throw new InvalidRequestError();
     }
   }
 
-  let text: string;
+  if (!request.body) throw new InvalidRequestError();
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
   try {
-    text = await request.text();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (total > limit - value.byteLength) {
+        await cancelReader(reader);
+        throw new InvalidRequestError();
+      }
+      total += value.byteLength;
+      chunks.push(value);
+    }
   } catch {
+    await cancelReader(reader);
     throw new InvalidRequestError();
+  } finally {
+    reader.releaseLock();
   }
-  if (new TextEncoder().encode(text).byteLength > limit) throw new InvalidRequestError();
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+async function parseBody<T>(request: Request, schema: SafeSchema<T>, limit: number): Promise<T> {
+  const bytes = await readBoundedBody(request, limit);
 
   let value: unknown;
   try {
-    value = JSON.parse(text);
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch {
     throw new InvalidRequestError();
   }
@@ -94,12 +135,21 @@ type LeaseSources = (input: {
   leaseMs: number;
 }) => Promise<SourceWithCompany[]>;
 
+type ReplaySources = (input: {
+  scanRunId: string;
+  requestedSourceId?: string;
+  limit: number;
+  now: Date;
+  leaseMs: number;
+}) => Promise<SourceWithCompany[]>;
+
 export type ScraperSourcesDependencies = {
   secret: string;
   now(): Date;
   randomId(): string;
   createScanRun: CreateScanRun;
   leaseSources: LeaseSources;
+  replaySources: ReplaySources;
 };
 
 function activeScanSlot(now: Date): "morning-scan" | "evening-scan" | null {
@@ -147,8 +197,7 @@ export function createScraperSourcesHandler(dependencies: ScraperSourcesDependen
         expectedSources: 0,
       });
       if (created.run.runtime !== "github_actions") throw new RequestConflictError();
-      const leased = await dependencies.leaseSources({
-        runtime: "github_actions",
+      const sourceRequest = {
         scanRunId: created.run.id,
         ...(body.requestedSourceId === undefined
           ? {}
@@ -156,7 +205,10 @@ export function createScraperSourcesHandler(dependencies: ScraperSourcesDependen
         limit: SOURCE_LIMIT,
         now,
         leaseMs: SOURCE_LEASE_MS,
-      });
+      };
+      const leased = created.created
+        ? await dependencies.leaseSources({ runtime: "github_actions", ...sourceRequest })
+        : await dependencies.replaySources(sourceRequest);
       const response = BrowserAssignmentsSchema.parse({
         scanRunId: created.run.id,
         sources: leased
@@ -167,119 +219,11 @@ export function createScraperSourcesHandler(dependencies: ScraperSourcesDependen
     });
 }
 
-type BrowserIngestResult = (
-  input: IngestScrapeResultWithSourceScanInput,
-) => Promise<{ sourceScan: { id: string }; summary: IngestSummary }>;
-
 export type ScraperIngestDependencies = {
   secret: string;
   now(): Date;
-  findSource(id: string): Promise<SourceWithCompany | null>;
-  ingestBrowserResult: BrowserIngestResult;
-  recordSourceScan(input: RecordSourceScanInput): Promise<{ id: string }>;
-  updateSource(id: string, patch: UpdateSourceInput): Promise<Source>;
-  releaseSourceLease(sourceId: string, owner: string): Promise<void>;
+  processBrowserResult(input: BrowserIngestionInput): Promise<IngestSummary>;
 };
-
-type HealthOutcome = "success" | "failure" | "policy" | "budget";
-
-const policyDiagnostics = new Set<Diagnostic["category"]>([
-  "browser_blocked",
-  "captcha_detected",
-  "policy_disallowed",
-]);
-
-function healthOutcome(result: ScrapeResult, trusted: boolean): HealthOutcome {
-  if (trusted) return "success";
-  if (result.diagnostics.some(({ category }) => policyDiagnostics.has(category))) return "policy";
-  if (result.diagnostics.some(({ category }) => category === "time_budget_exceeded")) {
-    return "budget";
-  }
-  return "failure";
-}
-
-function nextHealth(source: SourceWithCompany, outcome: HealthOutcome): SourceHealthUpdate {
-  return nextSourceHealth({
-    currentStatus: source.status,
-    consecutiveFailures: source.consecutiveFailures,
-    consecutiveBudgetFailures: source.consecutiveBudgetFailures,
-    outcome,
-  });
-}
-
-function sourceScan(
-  scanRunId: string,
-  source: SourceWithCompany,
-  result: ScrapeResult,
-  trusted: boolean,
-  health: SourceHealthUpdate,
-  diagnostics: Diagnostic[] = result.diagnostics,
-): RecordSourceScanInput {
-  const startedAt = new Date(result.startedAt);
-  const finishedAt = new Date(result.finishedAt);
-  return {
-    scanRunId,
-    sourceId: source.id,
-    adapterType: source.adapterType,
-    startedAt,
-    finishedAt,
-    durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime()),
-    observedCount: result.jobs.length,
-    complete: trusted,
-    status: health.status,
-    diagnostics,
-  };
-}
-
-function healthPatch(
-  result: ScrapeResult,
-  now: Date,
-  trusted: boolean,
-  health: SourceHealthUpdate,
-): UpdateSourceInput {
-  return {
-    status: health.status,
-    consecutiveFailures: health.consecutiveFailures,
-    consecutiveBudgetFailures: health.consecutiveBudgetFailures,
-    lastAttemptedAt: new Date(result.startedAt),
-    ...(trusted ? { lastSucceededAt: now, lastJobCount: result.jobs.length } : {}),
-  };
-}
-
-async function bestEffortFailedBrowserOutcome(
-  dependencies: ScraperIngestDependencies,
-  input: { scanRunId: string; source: SourceWithCompany; result: ScrapeResult; now: Date },
-): Promise<void> {
-  const health = nextHealth(input.source, "failure");
-  const diagnostics: Diagnostic[] = [
-    ...input.result.diagnostics,
-    {
-      category: "unexpected_error",
-      message: "Browser ingestion failed",
-      retryable: true,
-    },
-  ];
-  try {
-    await dependencies.recordSourceScan(
-      sourceScan(input.scanRunId, input.source, input.result, false, health, diagnostics),
-    );
-  } catch {
-    // The original ingestion error remains authoritative; continue terminal cleanup.
-  }
-  try {
-    await dependencies.updateSource(
-      input.source.id,
-      healthPatch(input.result, input.now, false, health),
-    );
-  } catch {
-    // Owner-fenced lease release must still be attempted.
-  }
-  try {
-    await dependencies.releaseSourceLease(input.source.id, input.scanRunId);
-  } catch {
-    // The original ingestion error remains authoritative.
-  }
-}
 
 export function createScraperIngestHandler(dependencies: ScraperIngestDependencies) {
   return (request: Request): Promise<Response> =>
@@ -287,58 +231,14 @@ export function createScraperIngestHandler(dependencies: ScraperIngestDependenci
       requireBearer(request, dependencies.secret);
       const body = await parseBody(request, BrowserIngestRequestSchema, INGEST_BODY_LIMIT);
       if (body.result.sourceId !== body.sourceId) throw new InvalidRequestError();
-      const source = await dependencies.findSource(body.sourceId);
-      if (!source) throw new RequestConflictError();
-      const now = dependencies.now();
-      const trusted = isTrustedScrapeResult(body.result);
-      const health = nextHealth(source, healthOutcome(body.result, trusted));
-      const scan = sourceScan(body.scanRunId, source, body.result, trusted, health);
+      const summary = await dependencies.processBrowserResult({
+        scanRunId: body.scanRunId,
+        sourceId: body.sourceId,
+        result: body.result,
+        observedAt: dependencies.now(),
+      });
 
-      let ingested: Awaited<ReturnType<BrowserIngestResult>>;
-      try {
-        ingested = await dependencies.ingestBrowserResult({
-          scanRunId: body.scanRunId,
-          source,
-          result: body.result,
-          observedAt: now,
-          sourceScan: {
-            adapterType: scan.adapterType,
-            startedAt: scan.startedAt,
-            finishedAt: scan.finishedAt,
-            durationMs: scan.durationMs,
-            observedCount: scan.observedCount,
-            complete: scan.complete,
-            status: scan.status,
-            diagnostics: scan.diagnostics,
-          },
-        });
-      } catch (error) {
-        if (error instanceof BrowserIngestionConflictError) throw error;
-        await bestEffortFailedBrowserOutcome(dependencies, {
-          scanRunId: body.scanRunId,
-          source,
-          result: body.result,
-          now,
-        });
-        throw error;
-      }
-
-      let cleanupError: unknown;
-      try {
-        await dependencies.updateSource(source.id, healthPatch(body.result, now, trusted, health));
-      } catch (error) {
-        cleanupError = error;
-      }
-      try {
-        await dependencies.releaseSourceLease(source.id, body.scanRunId);
-      } catch (error) {
-        cleanupError ??= error;
-      }
-      if (cleanupError !== undefined) throw cleanupError;
-
-      return jsonResponse(
-        BrowserIngestResponseSchema.parse({ accepted: true, summary: ingested.summary }),
-      );
+      return jsonResponse(BrowserIngestResponseSchema.parse({ accepted: true, summary }));
     });
 }
 
@@ -384,6 +284,7 @@ export type LightweightCronDependencies = {
     slot: "morning-scan" | "evening-scan";
     now: Date;
   }): Promise<ScanSummary>;
+  isScanRunTerminal(scanRunId: string): Promise<boolean>;
   finalizeImmediateBatch(scanRunId: string): Promise<void>;
   processNotificationOutbox(now: Date): Promise<OutboxProcessSummary>;
 };
@@ -399,7 +300,9 @@ export function createLightweightCronHandler(dependencies: LightweightCronDepend
       }
       await dependencies.finalizeStaleRuns({ now });
       const summary = await dependencies.runLightweightScan({ trigger: "schedule", slot, now });
-      if (!summary.skipped) await dependencies.finalizeImmediateBatch(summary.scanRunId);
+      const terminal =
+        !summary.skipped || (await dependencies.isScanRunTerminal(summary.scanRunId));
+      if (terminal) await dependencies.finalizeImmediateBatch(summary.scanRunId);
       const notifications = await dependencies.processNotificationOutbox(now);
       return jsonResponse({ ...summary, notifications });
     });

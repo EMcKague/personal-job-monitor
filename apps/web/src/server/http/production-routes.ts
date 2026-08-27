@@ -11,12 +11,8 @@ import {
   completeBrowserScanRun,
   createDatabase,
   createScanRun,
-  findSourceWithCompanyById,
-  ingestBrowserScrapeResultWithSourceScan,
   leaseSources,
-  recordSourceScan,
-  releaseSourceLease,
-  updateSource,
+  replayBrowserSourceAssignments,
   type Database,
 } from "@job-monitor/db";
 import { createResendSender, type EmailSender } from "@job-monitor/email";
@@ -26,6 +22,7 @@ import {
   createDatabaseScanPorts,
   createDatabaseStaleRunPorts,
 } from "../services/database-scan-ports";
+import { processBrowserScrapeResult } from "../services/browser-ingestion";
 import { buildAndQueueDigest } from "../services/digest";
 import { finalizeStaleRuns } from "../services/finalize-stale-runs";
 import { finalizeImmediateBatch, processNotificationOutbox } from "../services/notifications";
@@ -37,6 +34,7 @@ import {
   createScraperIngestHandler,
   createScraperSourcesHandler,
 } from "./routes";
+import { UnauthorizedRequestError, requireBearer } from "./authorization";
 import { safeErrorResponse } from "./responses";
 
 type WebRuntime = {
@@ -47,6 +45,31 @@ type WebRuntime = {
 };
 
 let cachedRuntime: WebRuntime | undefined;
+
+type BearerSecretName = "CRON_SECRET" | "SCRAPER_INGEST_SECRET";
+
+const invalidConfiguredSecret = "invalid-server-bearer-configuration";
+
+async function withProductionBearer(
+  request: Request,
+  name: BearerSecretName,
+  authorized: () => Promise<Response>,
+): Promise<Response> {
+  const configured = process.env[name];
+  const validConfiguration = typeof configured === "string" && configured.length >= 32;
+  try {
+    requireBearer(request, validConfiguration ? configured : invalidConfiguredSecret);
+    if (!validConfiguration) throw new UnauthorizedRequestError();
+  } catch (error) {
+    return safeErrorResponse(error);
+  }
+
+  try {
+    return await authorized();
+  } catch (error) {
+    return safeErrorResponse(error);
+  }
+}
 
 function runtime(): WebRuntime {
   if (cachedRuntime) return cachedRuntime;
@@ -80,8 +103,17 @@ async function hasImmediateNotification(db: Database, scanRunId: string): Promis
   return event !== undefined;
 }
 
+async function isScanRunTerminal(db: Database, scanRunId: string): Promise<boolean> {
+  const run = await db.query.scanRuns.findFirst({
+    columns: { status: true },
+    where: (table, { eq }) => eq(table.id, scanRunId),
+  });
+  if (!run) throw new Error(`scan run not found: ${scanRunId}`);
+  return run.status !== "running";
+}
+
 export async function handleScraperSources(request: Request): Promise<Response> {
-  try {
+  return withProductionBearer(request, "SCRAPER_INGEST_SECRET", async () => {
     const { db, env } = runtime();
     return await createScraperSourcesHandler({
       secret: env.SCRAPER_INGEST_SECRET,
@@ -89,31 +121,24 @@ export async function handleScraperSources(request: Request): Promise<Response> 
       randomId: randomUUID,
       createScanRun: (input) => createScanRun(db, input),
       leaseSources: (input) => leaseSources(db, input),
+      replaySources: (input) => replayBrowserSourceAssignments(db, input),
     })(request);
-  } catch (error) {
-    return safeErrorResponse(error);
-  }
+  });
 }
 
 export async function handleScraperIngest(request: Request): Promise<Response> {
-  try {
+  return withProductionBearer(request, "SCRAPER_INGEST_SECRET", async () => {
     const { db, env } = runtime();
     return await createScraperIngestHandler({
       secret: env.SCRAPER_INGEST_SECRET,
       now: () => new Date(),
-      findSource: (id) => findSourceWithCompanyById(db, id),
-      ingestBrowserResult: (input) => ingestBrowserScrapeResultWithSourceScan(db, input),
-      recordSourceScan: (input) => recordSourceScan(db, input),
-      updateSource: (id, patch) => updateSource(db, id, patch),
-      releaseSourceLease: (sourceId, owner) => releaseSourceLease(db, sourceId, owner),
+      processBrowserResult: (input) => processBrowserScrapeResult(db, input),
     })(request);
-  } catch (error) {
-    return safeErrorResponse(error);
-  }
+  });
 }
 
 export async function handleScraperComplete(request: Request): Promise<Response> {
-  try {
+  return withProductionBearer(request, "SCRAPER_INGEST_SECRET", async () => {
     const { db, env, sender } = runtime();
     return await createScraperCompleteHandler({
       secret: env.SCRAPER_INGEST_SECRET,
@@ -124,13 +149,11 @@ export async function handleScraperComplete(request: Request): Promise<Response>
       hasImmediateNotification: (scanRunId) => hasImmediateNotification(db, scanRunId),
       processNotificationOutbox: (now) => processNotificationOutbox(db, sender, now),
     })(request);
-  } catch (error) {
-    return safeErrorResponse(error);
-  }
+  });
 }
 
 export async function handleLightweightCron(request: Request): Promise<Response> {
-  try {
+  return withProductionBearer(request, "CRON_SECRET", async () => {
     const { db, env, sender, adapters } = runtime();
     return await createLightweightCronHandler({
       secret: env.CRON_SECRET,
@@ -146,16 +169,15 @@ export async function handleLightweightCron(request: Request): Promise<Response>
           concurrency: 3,
           ports: createDatabaseScanPorts(db, { adapters }),
         }),
+      isScanRunTerminal: (scanRunId) => isScanRunTerminal(db, scanRunId),
       finalizeImmediateBatch: (scanRunId) => finalizeImmediateBatch(db, scanRunId),
       processNotificationOutbox: (now) => processNotificationOutbox(db, sender, now),
     })(request);
-  } catch (error) {
-    return safeErrorResponse(error);
-  }
+  });
 }
 
 export async function handleDigestCron(request: Request): Promise<Response> {
-  try {
+  return withProductionBearer(request, "CRON_SECRET", async () => {
     const { db, env, sender } = runtime();
     return await createDigestCronHandler({
       secret: env.CRON_SECRET,
@@ -165,7 +187,5 @@ export async function handleDigestCron(request: Request): Promise<Response> {
       buildAndQueueDigest: (input) => buildAndQueueDigest(db, input),
       processNotificationOutbox: (now) => processNotificationOutbox(db, sender, now),
     })(request);
-  } catch (error) {
-    return safeErrorResponse(error);
-  }
+  });
 }

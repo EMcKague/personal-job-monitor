@@ -1,8 +1,10 @@
-import { and, eq, gt, inArray, isNull, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, lte, notExists, or, sql, type SQL } from "drizzle-orm";
 import type { Database } from "./client";
+import { BrowserIngestionConflictError } from "./ingest-result";
 import {
   companies,
   scanRuns,
+  sourceScans,
   sources,
   type Company,
   type CompanyKind,
@@ -73,6 +75,8 @@ export type LeaseSourcesInput = {
   now: Date;
   leaseMs: number;
 };
+
+export type ReplayBrowserSourceAssignmentsInput = Omit<LeaseSourcesInput, "runtime">;
 
 export async function findSourceWithCompanyById(
   db: Database,
@@ -272,6 +276,69 @@ export async function leaseSources(
       .innerJoin(companies, eq(sources.companyId, companies.id))
       .where(inArray(sources.id, ids));
     return rows.map(({ source, company }) => ({ ...source, company }));
+  });
+}
+
+export async function replayBrowserSourceAssignments(
+  db: Database,
+  input: ReplayBrowserSourceAssignmentsInput,
+): Promise<SourceWithCompany[]> {
+  if (input.limit <= 0 || input.leaseMs <= 0) return [];
+  return db.transaction(async (tx) => {
+    const [run] = await tx
+      .select({ runtime: scanRuns.runtime, status: scanRuns.status })
+      .from(scanRuns)
+      .where(eq(scanRuns.id, input.scanRunId))
+      .limit(1)
+      .for("update");
+    if (!run) throw new BrowserIngestionConflictError("scan_not_found");
+    if (run.runtime !== "github_actions") {
+      throw new BrowserIngestionConflictError("scan_not_browser");
+    }
+    if (run.status !== "running") return [];
+
+    const conditions = [
+      eq(sources.leaseOwner, input.scanRunId),
+      eq(sources.runtime, "github_actions"),
+      eq(sources.active, true),
+      isNull(sources.archivedAt),
+      inArray(sources.status, ["healthy", "warning", "failing"]),
+      notExists(
+        tx
+          .select({ value: sql<number>`1` })
+          .from(sourceScans)
+          .where(
+            and(eq(sourceScans.scanRunId, input.scanRunId), eq(sourceScans.sourceId, sources.id)),
+          ),
+      ),
+    ];
+    if (input.requestedSourceId !== undefined) {
+      conditions.push(eq(sources.id, input.requestedSourceId));
+    }
+    const selected = await tx
+      .select({ id: sources.id })
+      .from(sources)
+      .where(and(...conditions))
+      .orderBy(sources.createdAt, sources.id)
+      .limit(input.requestedSourceId === undefined ? input.limit : 1)
+      .for("update");
+    const ids = selected.map(({ id }) => id);
+    if (ids.length === 0) return [];
+
+    await tx
+      .update(sources)
+      .set({
+        leaseExpiresAt: new Date(input.now.getTime() + input.leaseMs),
+        updatedAt: input.now,
+      })
+      .where(and(inArray(sources.id, ids), eq(sources.leaseOwner, input.scanRunId)));
+    const rows = await tx
+      .select({ source: sources, company: companies })
+      .from(sources)
+      .innerJoin(companies, eq(sources.companyId, companies.id))
+      .where(inArray(sources.id, ids));
+    const byId = new Map(rows.map(({ source, company }) => [source.id, { ...source, company }]));
+    return ids.flatMap((id) => byId.get(id) ?? []);
   });
 }
 
