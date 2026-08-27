@@ -1,5 +1,6 @@
 import {
   EmailDeliveryError,
+  parseEmailMessage,
   renderDailyDigestEmail,
   renderImmediateMatchesEmail,
   type DailyDigestEmailProps,
@@ -10,6 +11,7 @@ import {
   claimOutbox,
   enqueueOutbox,
   immediateOutboxDetails,
+  materializeOutboxMessage,
   recordOutboxDelivered,
   recordOutboxFailed,
   type Database,
@@ -27,6 +29,14 @@ function requiredEnv(name: "RESEND_FROM" | "NOTIFICATION_EMAIL" | "APP_URL"): st
   const value = process.env[name];
   if (!value) throw new Error(`${name} is required to process notification outbox`);
   return value.replace(/\/$/, "");
+}
+
+function deliveryConfig(): { from: string; to: string; appUrl: string } {
+  return {
+    from: requiredEnv("RESEND_FROM"),
+    to: requiredEnv("NOTIFICATION_EMAIL"),
+    appUrl: requiredEnv("APP_URL"),
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -114,6 +124,48 @@ async function messageForOutbox(
   };
 }
 
+function validatedMaterializedMessage(row: OutboxRecord): EmailMessage {
+  const message = parseEmailMessage(row.materializedMessage);
+  if (message.idempotencyKey !== row.idempotencyKey) {
+    throw new Error("invalid email message snapshot: idempotencyKey does not match outbox");
+  }
+  return message;
+}
+
+async function durableMessageForOutbox(
+  db: Database,
+  row: OutboxRecord,
+  now: Date,
+): Promise<EmailMessage> {
+  if (row.materializedMessage !== null) return validatedMaterializedMessage(row);
+  if (!row.claimToken) throw new Error(`claimed outbox has no claim token: ${row.id}`);
+
+  const candidate = parseEmailMessage(await messageForOutbox(db, row, deliveryConfig()));
+  if (candidate.idempotencyKey !== row.idempotencyKey) {
+    throw new Error("invalid email message snapshot: idempotencyKey does not match outbox");
+  }
+  const materialized = await materializeOutboxMessage(db, {
+    id: row.id,
+    claimToken: row.claimToken,
+    message: candidate,
+    materializedAt: now,
+  });
+  return validatedMaterializedMessage(materialized);
+}
+
+function snapshotRecipient(row: OutboxRecord): string {
+  if (
+    row.materializedMessage !== null &&
+    typeof row.materializedMessage === "object" &&
+    !Array.isArray(row.materializedMessage) &&
+    "to" in row.materializedMessage &&
+    typeof row.materializedMessage.to === "string"
+  ) {
+    return row.materializedMessage.to;
+  }
+  return "<unresolved-notification-recipient>";
+}
+
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : "Unknown email delivery error";
   return message.slice(0, 2_000);
@@ -154,20 +206,17 @@ export async function processNotificationOutbox(
   sender: EmailSender,
   now: Date,
 ): Promise<OutboxProcessSummary> {
-  const config = {
-    from: requiredEnv("RESEND_FROM"),
-    to: requiredEnv("NOTIFICATION_EMAIL"),
-    appUrl: requiredEnv("APP_URL"),
-  };
   const claimed = await claimOutbox(db, now, 10);
   const summary = { claimed: claimed.length, delivered: 0, failed: 0 };
 
   for (const row of claimed) {
     if (!row.claimToken) throw new Error(`claimed outbox has no claim token: ${row.id}`);
     const context = historyContext(row);
+    let recipient = snapshotRecipient(row);
     let result: { messageId: string };
     try {
-      const message = await messageForOutbox(db, row, config);
+      const message = await durableMessageForOutbox(db, row, now);
+      recipient = message.to;
       result = await sender.send(message);
     } catch (error) {
       const attempt = row.attempts + 1;
@@ -180,7 +229,7 @@ export async function processNotificationOutbox(
         scanRunId: context.scanRunId,
         jobIds: context.jobIds,
         type: row.type,
-        recipient: config.to,
+        recipient,
         failedAt: now,
         nextAttemptAt: new Date(now.getTime() + delay),
         error: errorMessage(error),
@@ -195,7 +244,7 @@ export async function processNotificationOutbox(
       scanRunId: context.scanRunId,
       jobIds: context.jobIds,
       type: row.type,
-      recipient: config.to,
+      recipient,
       deliveredAt: now,
       resendMessageId: result.messageId,
     });

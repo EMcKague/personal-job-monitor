@@ -44,20 +44,41 @@ function diagnosticMessages(diagnostics: unknown[]): string[] {
   });
 }
 
+function deliveredDigestCutoff(payload: Record<string, unknown>, now: Date): Date | null {
+  const window = payload.window;
+  if (window === null || typeof window !== "object" || Array.isArray(window) || !("to" in window)) {
+    return null;
+  }
+  const value = window.to;
+  if (typeof value !== "string") return null;
+  const cutoff = new Date(value);
+  if (Number.isNaN(cutoff.getTime()) || cutoff.toISOString() !== value) return null;
+  return cutoff.getTime() <= now.getTime() ? cutoff : null;
+}
+
 async function digestWindow(db: Database, now: Date): Promise<DigestWindow> {
-  const previous = await db.query.notifications.findFirst({
-    columns: { sentAt: true },
-    where: (table, { and, eq, isNotNull, lte }) =>
-      and(
-        eq(table.type, "digest"),
-        eq(table.status, "delivered"),
-        isNotNull(table.sentAt),
-        lte(table.sentAt, now),
-      ),
-    orderBy: (table, { desc }) => [desc(table.sentAt)],
+  const delivered = await db.query.notifications.findMany({
+    columns: { outboxId: true },
+    where: (table, { and, eq }) => and(eq(table.type, "digest"), eq(table.status, "delivered")),
   });
+  const outboxIds = [...new Set(delivered.map(({ outboxId }) => outboxId))];
+  const deliveredOutboxes =
+    outboxIds.length === 0
+      ? []
+      : await db.query.notificationOutbox.findMany({
+          columns: { payload: true },
+          where: (table, { and, eq, inArray }) =>
+            and(
+              inArray(table.id, outboxIds),
+              eq(table.type, "digest"),
+              eq(table.status, "delivered"),
+            ),
+        });
+  const previousCutoff = deliveredOutboxes
+    .flatMap(({ payload }) => deliveredDigestCutoff(payload, now) ?? [])
+    .sort((left, right) => right.getTime() - left.getTime())[0];
   return {
-    from: previous?.sentAt ?? new Date(now.getTime() - 86_400_000),
+    from: previousCutoff ?? new Date(now.getTime() - 86_400_000),
     to: now,
     denverLocalDate: denverLocalDate(now),
   };

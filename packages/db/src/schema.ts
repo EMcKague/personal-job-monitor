@@ -321,6 +321,7 @@ export const notificationOutbox = pgTable(
     type: notificationType("type").notNull(),
     idempotencyKey: text("idempotency_key").notNull().unique(),
     payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    materializedMessage: jsonb("materialized_message").$type<unknown>(),
     status: deliveryStatus("status").notNull().default("pending"),
     attempts: integer("attempts").notNull().default(0),
     nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),

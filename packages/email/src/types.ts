@@ -7,6 +7,28 @@ export type EmailMessage = {
   idempotencyKey: string;
 };
 
+const emailMessageFields = ["from", "to", "subject", "html", "text", "idempotencyKey"] as const;
+
+export function parseEmailMessage(value: unknown): EmailMessage {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("invalid email message snapshot");
+  }
+  const record = value as Record<string, unknown>;
+  for (const field of emailMessageFields) {
+    if (typeof record[field] !== "string" || record[field].length === 0) {
+      throw new Error(`invalid email message snapshot: ${field}`);
+    }
+  }
+  return {
+    from: record.from as string,
+    to: record.to as string,
+    subject: record.subject as string,
+    html: record.html as string,
+    text: record.text as string,
+    idempotencyKey: record.idempotencyKey as string,
+  };
+}
+
 export interface EmailSender {
   send(message: EmailMessage): Promise<{ messageId: string }>;
 }

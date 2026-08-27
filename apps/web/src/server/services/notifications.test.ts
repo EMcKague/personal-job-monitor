@@ -2,12 +2,15 @@ import { createHash } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { EmailDeliveryError, type EmailMessage } from "@job-monitor/email";
 import {
+  claimOutbox,
+  companies,
   completeScanRun,
   createCompany,
   createScanRun,
   createSource,
   jobEvents,
   jobs,
+  materializeOutboxMessage,
   notificationOutbox,
   notifications,
   recordSourceScan,
@@ -219,6 +222,151 @@ describe("processNotificationOutbox", () => {
     expect(await testDb.select().from(notifications)).toMatchObject([
       { status: "failed", errorMessage: "temporary outage", resendMessageId: null },
     ]);
+  });
+
+  it("persists the complete message before send and reuses it after mutable data and config change", async () => {
+    const fixture = await createRunWithDiscoveredJobs([
+      { company: "Snapshot Co", kind: "standard", category: "apply_now" },
+    ]);
+    await finalizeImmediateBatch(testDb, fixture.scanRunId);
+    const sent: EmailMessage[] = [];
+    const sender = {
+      send: vi.fn(async (message: EmailMessage) => {
+        const [row] = await testDb.select().from(notificationOutbox);
+        expect(row?.materializedMessage).toEqual(message);
+        sent.push(message);
+        if (sent.length === 1) throw new Error("ambiguous network failure");
+        return { messageId: "email_snapshot" };
+      }),
+    };
+
+    await processNotificationOutbox(testDb, sender, finishedAt);
+    await testDb.update(jobs).set({ title: "Mutated title" });
+    await testDb.update(companies).set({ name: "Mutated company" });
+    process.env.RESEND_FROM = "Changed Sender <changed@example.com>";
+    process.env.NOTIFICATION_EMAIL = "changed-recipient@example.com";
+    process.env.APP_URL = "https://changed.example.com";
+
+    await processNotificationOutbox(testDb, sender, new Date(finishedAt.getTime() + 5 * 60_000));
+
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual(sent[0]);
+    expect(sent[1]?.idempotencyKey).toMatch(/^immediate:/);
+    expect(await testDb.select().from(notifications)).toMatchObject([
+      { status: "delivered", recipient: "owner@example.com", resendMessageId: "email_snapshot" },
+    ]);
+  });
+
+  it("reuses a crash-surviving snapshot after claim expiry without reading mutable config or jobs", async () => {
+    const fixture = await createRunWithDiscoveredJobs([
+      { company: "Crash Co", kind: "standard", category: "apply_now" },
+    ]);
+    await finalizeImmediateBatch(testDb, fixture.scanRunId);
+    const [claimed] = await claimOutbox(testDb, finishedAt, 1);
+    if (!claimed?.claimToken) throw new Error("expected claimed outbox");
+    const snapshot: EmailMessage = {
+      from: "Original <original@example.com>",
+      to: "original-recipient@example.com",
+      subject: "Crash-safe message",
+      html: "<p>Crash-safe</p>",
+      text: "Crash-safe",
+      idempotencyKey: claimed.idempotencyKey,
+    };
+    await materializeOutboxMessage(testDb, {
+      id: claimed.id,
+      claimToken: claimed.claimToken,
+      message: snapshot,
+      materializedAt: finishedAt,
+    });
+    await testDb.update(jobs).set({ title: "Changed after crash" });
+    delete process.env.RESEND_FROM;
+    delete process.env.NOTIFICATION_EMAIL;
+    delete process.env.APP_URL;
+    const send = vi.fn(async () => ({ messageId: "email_reclaimed" }));
+
+    await processNotificationOutbox(testDb, { send }, new Date(finishedAt.getTime() + 300_001));
+
+    expect(send).toHaveBeenCalledWith(snapshot);
+    expect(await testDb.select().from(notifications)).toMatchObject([
+      { status: "delivered", recipient: snapshot.to, resendMessageId: "email_reclaimed" },
+    ]);
+  });
+
+  it("fails a malformed persisted snapshot visibly without invoking the sender", async () => {
+    await testDb.insert(notificationOutbox).values({
+      type: "digest",
+      idempotencyKey: "digest:malformed-snapshot",
+      payload: {},
+      materializedMessage: { from: 42, idempotencyKey: "digest:malformed-snapshot" },
+      nextAttemptAt: finishedAt,
+      createdAt: finishedAt,
+      updatedAt: finishedAt,
+    });
+    const send = vi.fn(async () => ({ messageId: "must_not_send" }));
+
+    await expect(processNotificationOutbox(testDb, { send }, finishedAt)).resolves.toEqual({
+      claimed: 1,
+      delivered: 0,
+      failed: 1,
+    });
+
+    expect(send).not.toHaveBeenCalled();
+    expect(await testDb.select().from(notificationOutbox)).toMatchObject([
+      { status: "pending", attempts: 1, lastError: expect.stringMatching(/email message/i) },
+    ]);
+    expect(await testDb.select().from(notifications)).toMatchObject([
+      { status: "failed", errorMessage: expect.stringMatching(/email message/i) },
+    ]);
+  });
+
+  it("reuses a byte-identical digest message after a retryable failure and config mutation", async () => {
+    await testDb.insert(notificationOutbox).values({
+      type: "digest",
+      idempotencyKey: "digest:2026-08-26-snapshot",
+      payload: {
+        generatedAt: finishedAt.toISOString(),
+        window: {
+          from: new Date(finishedAt.getTime() - 86_400_000).toISOString(),
+          to: finishedAt.toISOString(),
+          denverLocalDate: "2026-08-26",
+        },
+        applyNowJobs: [],
+        goalJobs: [],
+        inactivatedJobs: [],
+        sourceHealth: {
+          healthy: 0,
+          warning: 0,
+          failing: 0,
+          unsupported: 0,
+          policy_blocked: 0,
+          cost_blocked: 0,
+          paused: 0,
+        },
+        unhealthySources: [],
+        dashboardUrl: "https://monitor.example.com",
+      },
+      nextAttemptAt: finishedAt,
+      createdAt: finishedAt,
+      updatedAt: finishedAt,
+    });
+    const sent: EmailMessage[] = [];
+    const sender = {
+      send: vi.fn(async (message: EmailMessage) => {
+        sent.push(message);
+        if (sent.length === 1) throw new Error("ambiguous digest failure");
+        return { messageId: "email_digest_snapshot" };
+      }),
+    };
+
+    await processNotificationOutbox(testDb, sender, finishedAt);
+    process.env.RESEND_FROM = "Changed Digest <changed@example.com>";
+    process.env.NOTIFICATION_EMAIL = "changed-digest@example.com";
+    process.env.APP_URL = "https://changed.example.com";
+    await processNotificationOutbox(testDb, sender, new Date(finishedAt.getTime() + 5 * 60_000));
+
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual(sent[0]);
+    expect(sent[1]?.idempotencyKey).toBe("digest:2026-08-26-snapshot");
   });
 
   it("keeps a mismatched-payload 409 terminal and visible in notification history", async () => {

@@ -32,6 +32,7 @@ import {
   enqueueOutbox,
   markOutboxDelivered,
   markOutboxFailed,
+  materializeOutboxMessage,
 } from "./notification-repository";
 import { applyMigrations, testDb, truncateAll } from "../../../scripts/test-database";
 import { createDatabase } from "./client";
@@ -1065,6 +1066,58 @@ describe("notification outbox", () => {
       .from(notificationOutbox)
       .where(eq(notificationOutbox.id, firstClaim.id));
     expect(stored?.status).toBe("delivered");
+  });
+
+  it("fences materialization by claim token and never replaces an existing message", async () => {
+    await enqueueOutbox(testDb, {
+      type: "immediate",
+      idempotencyKey: "materialized-claim",
+      payload: { scanRunId: randomUUID(), jobIds: [] },
+      now: noon,
+    });
+    const [firstClaim] = await claimOutbox(testDb, noon, 1);
+    const [secondClaim] = await claimOutbox(testDb, new Date(noon.getTime() + 300_001), 1);
+    if (!firstClaim?.claimToken || !secondClaim?.claimToken) {
+      throw new Error("expected fenced materialization claims");
+    }
+    const firstMessage = {
+      from: "Original <original@example.com>",
+      to: "owner@example.com",
+      subject: "Original",
+      html: "<p>Original</p>",
+      text: "Original",
+      idempotencyKey: firstClaim.idempotencyKey,
+    };
+    const replacement = { ...firstMessage, subject: "Replacement" };
+
+    await expect(
+      materializeOutboxMessage(testDb, {
+        id: firstClaim.id,
+        claimToken: firstClaim.claimToken,
+        message: replacement,
+        materializedAt: new Date(noon.getTime() + 300_002),
+      }),
+    ).rejects.toThrow(firstClaim.id);
+    await expect(
+      materializeOutboxMessage(testDb, {
+        id: secondClaim.id,
+        claimToken: secondClaim.claimToken,
+        message: firstMessage,
+        materializedAt: new Date(noon.getTime() + 300_003),
+      }),
+    ).resolves.toMatchObject({ materializedMessage: firstMessage });
+    await expect(
+      materializeOutboxMessage(testDb, {
+        id: secondClaim.id,
+        claimToken: secondClaim.claimToken,
+        message: replacement,
+        materializedAt: new Date(noon.getTime() + 300_004),
+      }),
+    ).resolves.toMatchObject({ materializedMessage: firstMessage });
+
+    expect(await testDb.select().from(notificationOutbox)).toMatchObject([
+      { status: "sending", claimToken: secondClaim.claimToken, materializedMessage: firstMessage },
+    ]);
   });
 
   it("marks delivery and failure outcomes and throws for unknown outbox IDs", async () => {

@@ -87,34 +87,48 @@ async function createEvent(input: {
   return job.id;
 }
 
-async function recordDeliveredDigest(sentAt: Date) {
+async function recordDigest(input: {
+  key: string;
+  cutoff: string | null;
+  sentAt: Date;
+  notificationStatus?: "delivered" | "failed";
+  outboxType?: "digest" | "immediate";
+  outboxStatus?: "delivered" | "failed";
+}) {
   const [outbox] = await testDb
     .insert(notificationOutbox)
     .values({
-      type: "digest",
-      idempotencyKey: "digest:previous",
-      payload: {},
-      status: "delivered",
-      nextAttemptAt: sentAt,
-      createdAt: sentAt,
-      updatedAt: sentAt,
+      type: input.outboxType ?? "digest",
+      idempotencyKey: input.key,
+      payload:
+        input.cutoff === null
+          ? { window: { to: "not-an-iso-timestamp" } }
+          : { window: { to: input.cutoff } },
+      status: input.outboxStatus ?? "delivered",
+      nextAttemptAt: input.sentAt,
+      createdAt: input.sentAt,
+      updatedAt: input.sentAt,
     })
     .returning({ id: notificationOutbox.id });
   if (!outbox) throw new Error("previous digest outbox was not inserted");
   await testDb.insert(notifications).values({
     outboxId: outbox.id,
-    type: "digest",
+    type: input.outboxType ?? "digest",
     recipient: "owner@example.com",
-    status: "delivered",
+    status: input.notificationStatus ?? "delivered",
     resendMessageId: "email_previous",
-    sentAt,
-    createdAt: sentAt,
+    sentAt: input.sentAt,
+    createdAt: input.sentAt,
   });
 }
 
 describe("buildAndQueueDigest", () => {
   it("starts after the previous successful digest and ends inclusively at now", async () => {
-    await recordDeliveredDigest(previousDigestAt);
+    await recordDigest({
+      key: "digest:previous",
+      cutoff: previousDigestAt.toISOString(),
+      sentAt: new Date(previousDigestAt.getTime() + 60_000),
+    });
     await createEvent({
       label: "boundary-old",
       companyKind: "standard",
@@ -170,6 +184,93 @@ describe("buildAndQueueDigest", () => {
     expect(payload.applyNowJobs.map(({ id }) => id)).toEqual([standardId]);
     expect(payload.goalJobs.map(({ id }) => id)).toEqual([goalId]);
     expect(payload.inactivatedJobs.map(({ id }) => id)).toEqual([inactiveId]);
+  });
+
+  it("includes events after a delayed digest cutoff rather than skipping to its delivery time", async () => {
+    const delayedDeliveryAt = new Date(previousDigestAt.getTime() + 60 * 60_000);
+    await recordDigest({
+      key: "digest:delayed",
+      cutoff: previousDigestAt.toISOString(),
+      sentAt: delayedDeliveryAt,
+    });
+    const gapId = await createEvent({
+      label: "delayed-gap",
+      companyKind: "goal",
+      matchCategory: "goal",
+      eventType: "discovered",
+      createdAt: new Date(previousDigestAt.getTime() + 30 * 60_000),
+    });
+
+    const queued = await buildAndQueueDigest(testDb, { now });
+    const row = (await testDb.select().from(notificationOutbox)).find(
+      ({ id }) => id === queued.outboxId,
+    );
+    const payload = row?.payload as {
+      window: { from: string };
+      goalJobs: Array<{ id: string }>;
+    };
+
+    expect(payload.window.from).toBe(previousDigestAt.toISOString());
+    expect(payload.goalJobs.map(({ id }) => id)).toContain(gapId);
+  });
+
+  it("uses the maximum delivered digest cutoff when delivery order differs", async () => {
+    const olderCutoff = new Date(previousDigestAt.getTime() - 60 * 60_000);
+    const newerCutoff = previousDigestAt;
+    await recordDigest({
+      key: "digest:newer-cutoff",
+      cutoff: newerCutoff.toISOString(),
+      sentAt: new Date(previousDigestAt.getTime() + 10 * 60_000),
+    });
+    await recordDigest({
+      key: "digest:older-cutoff-delivered-later",
+      cutoff: olderCutoff.toISOString(),
+      sentAt: new Date(previousDigestAt.getTime() + 20 * 60_000),
+    });
+
+    const queued = await buildAndQueueDigest(testDb, { now });
+    const row = (await testDb.select().from(notificationOutbox)).find(
+      ({ id }) => id === queued.outboxId,
+    );
+
+    expect((row?.payload as { window: { from: string } }).window.from).toBe(
+      newerCutoff.toISOString(),
+    );
+  });
+
+  it("does not advance the watermark for malformed, non-digest, failed, or future cutoffs", async () => {
+    await recordDigest({
+      key: "digest:malformed-cutoff",
+      cutoff: null,
+      sentAt: previousDigestAt,
+    });
+    await recordDigest({
+      key: "immediate:delivered-cutoff",
+      cutoff: previousDigestAt.toISOString(),
+      sentAt: previousDigestAt,
+      outboxType: "immediate",
+    });
+    await recordDigest({
+      key: "digest:failed-notification",
+      cutoff: previousDigestAt.toISOString(),
+      sentAt: previousDigestAt,
+      notificationStatus: "failed",
+      outboxStatus: "failed",
+    });
+    await recordDigest({
+      key: "digest:future-cutoff",
+      cutoff: new Date(now.getTime() + 1).toISOString(),
+      sentAt: previousDigestAt,
+    });
+
+    const queued = await buildAndQueueDigest(testDb, { now });
+    const row = (await testDb.select().from(notificationOutbox)).find(
+      ({ id }) => id === queued.outboxId,
+    );
+
+    expect((row?.payload as { window: { from: string } }).window.from).toBe(
+      new Date(now.getTime() - 86_400_000).toISOString(),
+    );
   });
 
   it("uses a 24-hour first window and always queues one idempotent empty digest", async () => {

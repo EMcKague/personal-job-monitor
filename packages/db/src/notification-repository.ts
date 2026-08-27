@@ -32,6 +32,13 @@ export type FailedOutboxInput = {
   terminal: boolean;
 };
 
+export type MaterializeOutboxMessageInput = {
+  id: string;
+  claimToken: string;
+  message: unknown;
+  materializedAt: Date;
+};
+
 export type ImmediateOutboxDetails = {
   idempotencyKey: string;
   payload: { scanRunId: string; jobIds: string[] };
@@ -134,6 +141,44 @@ export async function claimOutbox(db: Database, now: Date, limit: number): Promi
         ),
       )
       .returning();
+  });
+}
+
+export async function materializeOutboxMessage(
+  db: Database,
+  input: MaterializeOutboxMessageInput,
+): Promise<OutboxRecord> {
+  return db.transaction(async (tx) => {
+    const [materialized] = await tx
+      .update(notificationOutbox)
+      .set({ materializedMessage: input.message, updatedAt: input.materializedAt })
+      .where(
+        and(
+          eq(notificationOutbox.id, input.id),
+          eq(notificationOutbox.status, "sending"),
+          eq(notificationOutbox.claimToken, input.claimToken),
+          isNull(notificationOutbox.materializedMessage),
+        ),
+      )
+      .returning();
+    if (materialized) return materialized;
+
+    const [existing] = await tx
+      .select()
+      .from(notificationOutbox)
+      .where(
+        and(
+          eq(notificationOutbox.id, input.id),
+          eq(notificationOutbox.status, "sending"),
+          eq(notificationOutbox.claimToken, input.claimToken),
+        ),
+      )
+      .limit(1);
+    if (!existing) throw new Error(`outbox claim is not active: ${input.id}`);
+    if (existing.materializedMessage === null) {
+      throw new Error(`outbox message could not be materialized: ${input.id}`);
+    }
+    return existing;
   });
 }
 
