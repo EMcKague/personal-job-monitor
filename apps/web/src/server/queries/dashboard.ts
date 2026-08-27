@@ -16,6 +16,9 @@ const COMPANY_OPTION_LIMIT = 250;
 const VERSION_LIMIT = 100;
 const EVENT_LIMIT = 250;
 const SOURCE_OUTCOME_LIMIT = 250;
+const DIAGNOSTIC_RAW_LIMIT = 256;
+const DIAGNOSTIC_DISPLAY_LIMIT = 100;
+const MAX_DIAGNOSTIC_MESSAGE_BYTES = 8_000;
 const MAX_QUERY_LENGTH = 120;
 const MAX_CURSOR_LENGTH = 512;
 const MAX_TEXT_LENGTH = 500;
@@ -260,9 +263,25 @@ const exactTimestampSchema = z.string().superRefine((value, context) => {
     context.addIssue({ code: "custom", message: "invalid exact timestamp" });
     return;
   }
-  const millisecondTimestamp = `${value.slice(0, 23)}Z`;
-  const parsed = new Date(millisecondTimestamp);
-  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString() !== millisecondTimestamp) {
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (
+    year < 1 ||
+    year > 9_999 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > (daysInMonth[month - 1] ?? 0) ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
     context.addIssue({ code: "custom", message: "invalid exact timestamp" });
   }
 });
@@ -340,19 +359,28 @@ function locationLabels(value: unknown): string[] {
   return output;
 }
 
-function diagnosticViews(value: unknown): DiagnosticView[] {
-  if (!Array.isArray(value)) return [];
+function diagnosticViews(
+  value: unknown,
+  rawDiagnosticsTruncated: boolean,
+): { diagnostics: DiagnosticView[]; diagnosticsTruncated: boolean } {
+  if (!Array.isArray(value)) {
+    return { diagnostics: [], diagnosticsTruncated: rawDiagnosticsTruncated };
+  }
   const output: DiagnosticView[] = [];
-  for (const candidate of value) {
+  let diagnosticsTruncated = rawDiagnosticsTruncated || value.length > DIAGNOSTIC_RAW_LIMIT;
+  for (const candidate of value.slice(0, DIAGNOSTIC_RAW_LIMIT)) {
     const parsed = DiagnosticSchema.safeParse(candidate);
     if (!parsed.success) continue;
-    output.push({
-      category: parsed.data.category,
-      message: parsed.data.message.slice(0, MAX_TEXT_LENGTH),
-    });
-    if (output.length === 100) break;
+    if (output.length < DIAGNOSTIC_DISPLAY_LIMIT) {
+      output.push({
+        category: parsed.data.category,
+        message: parsed.data.message.slice(0, MAX_TEXT_LENGTH),
+      });
+    } else {
+      diagnosticsTruncated = true;
+    }
   }
-  return output;
+  return { diagnostics: output, diagnosticsTruncated };
 }
 
 function safeApplicationUrl(value: unknown): string | null {
@@ -1102,7 +1130,7 @@ type OutcomeRow = {
   durationMs: unknown;
   observedCount: unknown;
   diagnostics: unknown;
-  diagnosticsTruncated: unknown;
+  rawDiagnosticsTruncated: unknown;
   totalOutcomes: unknown;
 };
 
@@ -1128,7 +1156,7 @@ export async function getScanRunDetail(
       ss.duration_ms as "durationMs",
       ss.observed_count as "observedCount",
       diagnostic_summary.diagnostics,
-      diagnostic_summary.diagnostics_truncated as "diagnosticsTruncated",
+      diagnostic_summary.raw_diagnostics_truncated as "rawDiagnosticsTruncated",
       count(*) over ()::int as "totalOutcomes"
     from source_scans ss
     inner join sources s on s.id = ss.source_id
@@ -1136,45 +1164,53 @@ export async function getScanRunDetail(
     left join lateral (
       select
         coalesce(
-          jsonb_agg(valid.value order by valid.valid_position)
-            filter (where valid.valid_position <= 100),
+          jsonb_agg(
+            jsonb_build_object(
+              'category', case
+                when jsonb_typeof(entry.value) = 'object'
+                  and jsonb_typeof(entry.value->'category') = 'string'
+                  and octet_length(entry.value->>'category') between 1 and 80
+                  then entry.value->>'category'
+                else null
+              end,
+              'message', case
+                when jsonb_typeof(entry.value) = 'object'
+                  and jsonb_typeof(entry.value->'message') = 'string'
+                  and octet_length(entry.value->>'message') between 1 and ${MAX_DIAGNOSTIC_MESSAGE_BYTES}
+                  then entry.value->>'message'
+                else null
+              end,
+              'retryable', case
+                when jsonb_typeof(entry.value) = 'object'
+                  and jsonb_typeof(entry.value->'retryable') = 'boolean'
+                  then entry.value->'retryable'
+                else null
+              end
+            )
+            order by entry.ordinality
+          ) filter (where entry.ordinality is not null),
           '[]'::jsonb
         ) as diagnostics,
-        count(*) > 100 as diagnostics_truncated
-      from (
+        bounded.raw_diagnostics_truncated
+      from lateral (
         select
-          entry.value,
-          row_number() over (order by entry.ordinality) as valid_position
-        from jsonb_array_elements(
           case
-            when jsonb_typeof(ss.diagnostics) = 'array' then ss.diagnostics
+            when jsonb_typeof(ss.diagnostics) = 'array'
+              then jsonb_path_query_array(
+                ss.diagnostics,
+                ${`$[0 to ${DIAGNOSTIC_RAW_LIMIT - 1}]`}::jsonpath
+              )
             else '[]'::jsonb
-          end
-        ) with ordinality as entry(value, ordinality)
-        where jsonb_typeof(entry.value) = 'object'
-          and entry.value->>'category' in (
-            'network_timeout',
-            'rate_limited',
-            'http_error',
-            'markup_changed',
-            'zero_result_anomaly',
-            'pagination_incomplete',
-            'browser_blocked',
-            'captcha_detected',
-            'policy_disallowed',
-            'time_budget_exceeded',
-            'payload_invalid',
-            'ingestion_unauthorized',
-            'qualification_parse_warning',
-            'email_delivery_failed',
-            'unexpected_error'
-          )
-          and jsonb_typeof(entry.value->'message') = 'string'
-          and length(entry.value->>'message') between 1 and 2000
-          and jsonb_typeof(entry.value->'retryable') = 'boolean'
-        order by entry.ordinality
-        limit 101
-      ) valid
+          end as raw_diagnostics,
+          case
+            when jsonb_typeof(ss.diagnostics) = 'array'
+              then jsonb_array_length(ss.diagnostics) > ${DIAGNOSTIC_RAW_LIMIT}
+            else false
+          end as raw_diagnostics_truncated
+      ) bounded
+      left join lateral jsonb_array_elements(bounded.raw_diagnostics)
+        with ordinality as entry(value, ordinality) on true
+      group by bounded.raw_diagnostics_truncated
     ) diagnostic_summary on true
     where ss.scan_run_id = ${scanRunId}::uuid
     order by lower(c.name), lower(s.name), ss.id
@@ -1186,21 +1222,23 @@ export async function getScanRunDetail(
   const view = mapScanRun(run);
   return {
     ...view,
-    outcomes: rows.slice(0, SOURCE_OUTCOME_LIMIT).map((row) => ({
-      id: row.id,
-      sourceId: row.sourceId,
-      sourceName: boundedText(row.sourceName, 200) ?? "Unknown source",
-      companyName: boundedText(row.companyName, 200) ?? "Unknown company",
-      adapterType: boundedText(row.adapterType, 80) ?? "Unknown adapter",
-      status: row.status,
-      complete: row.complete,
-      startedAt: requiredDate(row.startedAt),
-      finishedAt: requiredDate(row.finishedAt),
-      durationMs: nonnegativeInteger(row.durationMs),
-      observedCount: nonnegativeInteger(row.observedCount),
-      diagnostics: diagnosticViews(row.diagnostics),
-      diagnosticsTruncated: row.diagnosticsTruncated === true,
-    })),
+    outcomes: rows.slice(0, SOURCE_OUTCOME_LIMIT).map((row) => {
+      const diagnostics = diagnosticViews(row.diagnostics, row.rawDiagnosticsTruncated === true);
+      return {
+        id: row.id,
+        sourceId: row.sourceId,
+        sourceName: boundedText(row.sourceName, 200) ?? "Unknown source",
+        companyName: boundedText(row.companyName, 200) ?? "Unknown company",
+        adapterType: boundedText(row.adapterType, 80) ?? "Unknown adapter",
+        status: row.status,
+        complete: row.complete,
+        startedAt: requiredDate(row.startedAt),
+        finishedAt: requiredDate(row.finishedAt),
+        durationMs: nonnegativeInteger(row.durationMs),
+        observedCount: nonnegativeInteger(row.observedCount),
+        ...diagnostics,
+      };
+    }),
     outcomesTruncated: totalOutcomes > SOURCE_OUTCOME_LIMIT,
     missingOutcomeCount: Math.max(0, view.expectedSources - totalOutcomes),
   };

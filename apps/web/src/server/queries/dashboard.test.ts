@@ -162,6 +162,14 @@ function expectValidation(promise: Promise<unknown>) {
   });
 }
 
+function encodedCursor(
+  kind: "jobs" | "scans" | "notifications",
+  at: string,
+  id = "00000000-0000-4000-8000-000000000001",
+): string {
+  return Buffer.from(JSON.stringify({ v: 2, kind, at, id }), "utf8").toString("base64url");
+}
+
 describe("dashboard request validation", () => {
   it("turns Denver calendar dates into DST-correct inclusive-day bounds", () => {
     const spring = parseJobSearchParams({ from: "2026-03-08", to: "2026-03-08" });
@@ -212,6 +220,38 @@ describe("dashboard request validation", () => {
     }
   });
 
+  it("rejects PostgreSQL-incompatible exact cursor calendars in every page parser", () => {
+    const invalidTimestamps = [
+      "0000-01-01T00:00:00.000000Z",
+      "1900-02-29T12:00:00.123456Z",
+      "2026-04-31T12:00:00.123456Z",
+    ];
+
+    for (const timestamp of invalidTimestamps) {
+      expect(() => parseJobSearchParams({ cursor: encodedCursor("jobs", timestamp) })).toThrow(
+        DashboardValidationError,
+      );
+      expect(() =>
+        parseHistorySearchParams("scans", { cursor: encodedCursor("scans", timestamp) }),
+      ).toThrow(DashboardValidationError);
+      expect(() =>
+        parseHistorySearchParams("notifications", {
+          cursor: encodedCursor("notifications", timestamp),
+        }),
+      ).toThrow(DashboardValidationError);
+    }
+  });
+
+  it("accepts canonical PostgreSQL-range calendars without losing six-digit precision", () => {
+    const firstYear = encodedCursor("jobs", "0001-01-01T00:00:00.000001Z");
+    const leapDay = encodedCursor("scans", "2000-02-29T23:59:59.123456Z");
+    const lastYear = encodedCursor("notifications", "9999-12-31T23:59:59.999999Z");
+
+    expect(parseJobSearchParams({ cursor: firstYear }).filters.cursor).toBe(firstYear);
+    expect(parseHistorySearchParams("scans", { cursor: leapDay })).toBe(leapDay);
+    expect(parseHistorySearchParams("notifications", { cursor: lastYear })).toBe(lastYear);
+  });
+
   it("validates every exported query again before touching its database argument", async () => {
     const noDatabase = undefined as unknown as Database;
     const obsoleteLossyCursor = Buffer.from(
@@ -248,6 +288,33 @@ describe("dashboard request validation", () => {
     await expectValidation(listNotifications(noDatabase, ""));
     await expectValidation(listNotifications(noDatabase, 0 as never));
     await expectValidation(listNotifications(noDatabase, "x".repeat(600)));
+  });
+
+  it("rejects invalid exact cursor calendars in every exported query before SQL", async () => {
+    const noDatabase = undefined as unknown as Database;
+    for (const timestamp of ["0000-01-01T00:00:00.000000Z", "1900-02-29T12:00:00.123456Z"]) {
+      await expectValidation(
+        listDashboardJobs(noDatabase, { cursor: encodedCursor("jobs", timestamp) }),
+      );
+      await expectValidation(listScanRuns(noDatabase, encodedCursor("scans", timestamp)));
+      await expectValidation(
+        listNotifications(noDatabase, encodedCursor("notifications", timestamp)),
+      );
+    }
+  });
+
+  it("binds valid boundary-year and leap-day exact cursors safely to PostgreSQL", async () => {
+    await expect(
+      listDashboardJobs(testDb, {
+        cursor: encodedCursor("jobs", "0001-01-01T00:00:00.000001Z"),
+      }),
+    ).resolves.toEqual({ items: [], nextCursor: null });
+    await expect(
+      listScanRuns(testDb, encodedCursor("scans", "2000-02-29T23:59:59.123456Z")),
+    ).resolves.toEqual({ items: [], nextCursor: null });
+    await expect(
+      listNotifications(testDb, encodedCursor("notifications", "9999-12-31T23:59:59.999999Z")),
+    ).resolves.toEqual({ items: [], nextCursor: null });
   });
 });
 
@@ -925,6 +992,139 @@ describe("scan history", () => {
     expect(detail?.outcomes[0]).toMatchObject({ diagnosticsTruncated: true });
     expect(JSON.stringify(detail)).not.toContain("Malformed 1");
     expect(JSON.stringify(detail)).not.toContain("Valid diagnostic 101");
+  });
+
+  it("validates every bounded diagnostic candidate in JavaScript before selecting the display cap", async () => {
+    const source = await seedCompanySource("UTF-16 diagnostic source");
+    const run = await seedRun({ sequence: 1, expectedSources: 1, completedSources: 1 });
+    const astralInvalid = Array.from({ length: 101 }, (_, index) => ({
+      category: "pagination_incomplete" as const,
+      message: `${"😀".repeat(1_001)}${index}`,
+      retryable: true,
+    }));
+    expect(astralInvalid[0]!.message.length).toBeGreaterThan(2_000);
+    await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: source.source.id,
+      adapterType: "static-html",
+      startedAt: run.startedAt,
+      finishedAt: run.finishedAt!,
+      durationMs: 60_000,
+      observedCount: 1,
+      complete: true,
+      status: "healthy",
+      diagnostics: [
+        ...astralInvalid,
+        {
+          category: "markup_changed",
+          message: "Valid diagnostic after the astral prefix",
+          retryable: false,
+        },
+      ],
+    });
+
+    const outcome = (await getScanRunDetail(testDb, run.id))?.outcomes[0];
+    expect(outcome?.diagnostics).toEqual([
+      {
+        category: "markup_changed",
+        message: "Valid diagnostic after the astral prefix",
+      },
+    ]);
+    expect(outcome?.diagnosticsTruncated).toBe(false);
+  });
+
+  it("marks a diagnostic array with an unexamined raw tail as explicitly truncated", async () => {
+    const source = await seedCompanySource("Raw diagnostic bound source");
+    const run = await seedRun({ sequence: 1, expectedSources: 1, completedSources: 1 });
+    await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: source.source.id,
+      adapterType: "static-html",
+      startedAt: run.startedAt,
+      finishedAt: run.finishedAt!,
+      durationMs: 60_000,
+      observedCount: 1,
+      complete: true,
+      status: "healthy",
+      diagnostics: [
+        {
+          category: "markup_changed",
+          message: "Visible diagnostic",
+          retryable: false,
+        },
+        ...Array.from({ length: 299 }, (_, index) => ({
+          category: "not_valid",
+          message: `Malformed tail ${index + 1}`,
+          retryable: false,
+        })),
+      ] as never,
+    });
+
+    const outcome = (await getScanRunDetail(testDb, run.id))?.outcomes[0];
+    expect(outcome?.diagnostics).toEqual([
+      { category: "markup_changed", message: "Visible diagnostic" },
+    ]);
+    expect(outcome?.diagnosticsTruncated).toBe(true);
+    expect(JSON.stringify(outcome)).not.toContain("Malformed tail");
+  });
+
+  it("bounds raw JSON before expansion and projects only diagnostic contract fields", async () => {
+    const source = await seedCompanySource("Diagnostic projection source");
+    const run = await seedRun({ sequence: 1, expectedSources: 1, completedSources: 1 });
+    await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: source.source.id,
+      adapterType: "static-html",
+      startedAt: run.startedAt,
+      finishedAt: run.finishedAt!,
+      durationMs: 60_000,
+      observedCount: 1,
+      complete: true,
+      status: "healthy",
+      diagnostics: [
+        {
+          category: "markup_changed",
+          message: "Projected diagnostic",
+          retryable: false,
+          extra: { nested: "must-not-cross-query-boundary".repeat(1_000) },
+        },
+      ],
+    });
+
+    const emittedSql: string[] = [];
+    const rawResults: unknown[][] = [];
+    const client = testDb.$client as unknown as (
+      strings: TemplateStringsArray,
+      ...values: unknown[]
+    ) => Promise<unknown[]>;
+    const observingDatabase = {
+      $client: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        emittedSql.push(Array.from(strings).join("?"));
+        const rows = await client(strings, ...values);
+        rawResults.push(rows);
+        return rows;
+      },
+    } as unknown as Database;
+
+    const detail = await getScanRunDetail(observingDatabase, run.id);
+    const outcomeRows = rawResults.at(-1) as Array<{ diagnostics?: unknown }>;
+    expect(outcomeRows[0]?.diagnostics).toEqual([
+      {
+        category: "markup_changed",
+        message: "Projected diagnostic",
+        retryable: false,
+      },
+    ]);
+    expect(JSON.stringify(detail)).not.toContain("must-not-cross-query-boundary");
+
+    const outcomeSql = emittedSql.at(-1)?.replace(/\s+/g, " ").trim().toLowerCase() ?? "";
+    const boundedSliceAt = outcomeSql.indexOf("jsonb_path_query_array");
+    const expansionAt = outcomeSql.indexOf("jsonb_array_elements");
+    expect(boundedSliceAt).toBeGreaterThan(-1);
+    expect(expansionAt).toBeGreaterThan(boundedSliceAt);
+    expect(outcomeSql).toContain("jsonb_array_elements(bounded.raw_diagnostics)");
+    expect(outcomeSql).toContain("jsonb_build_object");
+    expect(outcomeSql).toContain("octet_length");
   });
 
   it("paginates tied started timestamps without duplicates after an intervening insert", async () => {
