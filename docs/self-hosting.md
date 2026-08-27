@@ -136,16 +136,18 @@ WAF CAPTCHA to automation; keep its exact official URL, `https://www.domo.com/co
 allow it to remain durably `unsupported` with diagnostics rather than substituting an unofficial
 URL.
 
-Rerun `pnpm db:seed` once and confirm the summary still represents ten active identities with no
-duplicates. Seed output contains company/kind/adapter summaries only, never fetched content or raw
-error internals.
+Rerun `pnpm db:seed` once and confirm the database still contains ten non-archived identities with no
+duplicates: nine active sources plus Domo durably `unsupported`/inactive. Seed output contains
+company/kind/adapter summaries only, never fetched content or raw error internals.
 
 ## 9. Perform read-only runtime dry-runs
 
 Use the manual **Read-only live source smoke** workflow before enabling scheduled work. It accepts
-one public HTTPS source URL, reuses production URL validation and socket pinning, has a ten-minute
-job cap and eight-minute internal cap, writes no records, and sends no email. Its sole JSON output is
-limited to adapter/runtime, completion state, job count, and diagnostic category names.
+one public HTTPS source URL, reuses production URL validation and socket pinning, and is bounded by
+the ten-minute GitHub job hard cap. Detection and lightweight adapter work do not have a separate
+whole-process internal timeout; the browser adapter retains its 240-second per-source deadline. The
+workflow writes no records and sends no email. Its sole JSON output is limited to adapter/runtime,
+completion state, job count, and diagnostic category names.
 
 Run it once with a supported ATS/static source to exercise the lightweight adapter path and once
 with a browser-detected source to exercise Playwright. Do not use a URL containing credentials. A

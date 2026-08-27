@@ -54,26 +54,12 @@ export type LiveSmokeCliDependencies = {
   logError(message: string): void;
 };
 
-export function parseLiveSmokeArguments(args: string[]): { sourceUrl: string } {
-  let sourceUrl: string | undefined;
-  for (let index = 0; index < args.length; index += 1) {
-    const argument = args[index];
-    let value: string | undefined;
-    if (argument === "--source-url") {
-      value = args[index + 1];
-      index += 1;
-    } else if (argument?.startsWith("--source-url=")) {
-      value = argument.slice("--source-url=".length);
-    } else {
-      throw new Error("Invalid live smoke arguments");
-    }
-    if (sourceUrl !== undefined || value === undefined || value.trim() === "") {
-      throw new Error("Invalid live smoke arguments");
-    }
-    sourceUrl = value.trim();
+function sourceUrlFromEnvironment(env: NodeJS.ProcessEnv): string {
+  const sourceUrl = env.SOURCE_URL?.trim();
+  if (sourceUrl === undefined || sourceUrl === "") {
+    throw new Error("Invalid live smoke environment");
   }
-  if (sourceUrl === undefined) throw new Error("Invalid live smoke arguments");
-  return { sourceUrl };
+  return sourceUrl;
 }
 
 function categories(values: readonly { category: string }[]): string[] {
@@ -211,14 +197,14 @@ const productionDependencies: LiveSmokeCliDependencies = {
 };
 
 export async function runLiveSmoke(
-  args: string[] = process.argv.slice(2),
+  env: NodeJS.ProcessEnv = process.env,
   dependencies: LiveSmokeCliDependencies = productionDependencies,
 ): Promise<number> {
   let runtime: LiveSmokeRuntime | undefined;
   let summary = failedSummary("unexpected_error");
   let exitCode = 1;
   try {
-    const { sourceUrl } = parseLiveSmokeArguments(args);
+    const sourceUrl = sourceUrlFromEnvironment(env);
     runtime = dependencies.createRuntime();
     summary = await runtime.probe(sourceUrl);
     exitCode = summary.completionState === "complete" ? 0 : 1;

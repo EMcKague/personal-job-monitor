@@ -40,4 +40,4 @@ jobs:
           APP_URL: ${{ secrets.APP_URL }}
           SCRAPER_INGEST_SECRET: ${{ secrets.SCRAPER_INGEST_SECRET }}
           SOURCE_ID: ${{ inputs.source_id }}
-        run: pnpm --filter @job-monitor/scraper scan -- --source-id="$SOURCE_ID"
+        run: pnpm --filter @job-monitor/scraper scan --source-id="$SOURCE_ID"

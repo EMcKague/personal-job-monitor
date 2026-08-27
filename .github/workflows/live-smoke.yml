@@ -31,4 +31,4 @@ jobs:
       - name: Probe one source without persistence or email
         env:
           SOURCE_URL: ${{ inputs.source_url }}
-        run: pnpm --filter @job-monitor/scraper live-smoke -- --source-url="$SOURCE_URL"
+        run: pnpm --filter @job-monitor/scraper live-smoke

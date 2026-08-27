@@ -170,9 +170,18 @@ describe("release deployment configuration", () => {
     expect(selfHosting).toContain("http://localhost:3000/api/auth/callback/google");
     expect(selfHosting).toContain("https://YOUR_DEPLOYMENT_DOMAIN/api/auth/callback/google");
     expect(selfHosting).toContain("https://www.domo.com/company/careers");
+    expect(selfHosting).toContain("ten non-archived identities");
+    expect(selfHosting).toContain("nine active sources plus Domo");
+    expect(selfHosting).toContain("`unsupported`/inactive");
     expect(selfHosting).toContain("**only** these Actions secrets");
     expect(selfHosting).toContain("writes no records");
     expect(selfHosting).toContain("sends no email");
+    expect(selfHosting).toContain("ten-minute GitHub job hard cap");
+    expect(selfHosting).not.toContain("eight-minute internal cap");
+    expect(operations).toContain(
+      "four-minute per-source cap within a 20-minute end-to-end worker deadline",
+    );
+    expect(operations).toContain("GitHub job has a 30-minute outer cap");
     expect(documentation).toContain("20 minutes × 2 runs/day × 31 days = 1,240 minutes/month");
     expect(documentation).toContain("760");
     expect(documentation).toContain("Fluid Compute");
