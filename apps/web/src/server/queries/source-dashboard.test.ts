@@ -306,7 +306,28 @@ describe("overview dashboard query", () => {
   it("falls back to the prior 24 hours when no delivered digest exists", async () => {
     const overview = await loadOverviewDashboard(testDb, NOW);
     expect(overview.discoveryWindowStartedAt).toEqual(new Date("2026-08-26T18:00:00.000Z"));
+    expect(overview.discoveryWindowBasis).toBe("24-hour fallback");
     expect(overview.lastDeliveredDigestAt).toBeNull();
+  });
+
+  it("labels the 24-hour fallback when deliveries have no valid current cutoff", async () => {
+    await insertDeliveredDigest({
+      key: "digest:malformed-only",
+      payload: { window: { to: "not-an-iso-timestamp" } },
+      sentAt: new Date("2026-08-27T17:40:00.000Z"),
+    });
+    const latestDelivery = new Date("2026-08-27T17:50:00.000Z");
+    await insertDeliveredDigest({
+      key: "digest:future-only",
+      payload: { window: { to: "2026-08-27T18:00:00.001Z" } },
+      sentAt: latestDelivery,
+    });
+
+    const overview = await loadOverviewDashboard(testDb, NOW);
+
+    expect(overview.lastDeliveredDigestAt).toEqual(latestDelivery);
+    expect(overview.discoveryWindowStartedAt).toEqual(new Date("2026-08-26T18:00:00.000Z"));
+    expect(overview.discoveryWindowBasis).toBe("24-hour fallback");
   });
 
   it("separates the latest delivery timestamp from the greatest valid delivered cutoff", async () => {
@@ -336,6 +357,7 @@ describe("overview dashboard query", () => {
     const overview = await loadOverviewDashboard(testDb, NOW);
 
     expect(overview.discoveryWindowStartedAt).toEqual(greatestCutoff);
+    expect(overview.discoveryWindowBasis).toBe("Digest cutoff");
     expect(overview.lastDeliveredDigestAt).toEqual(latestDelivery);
   });
 

@@ -35,6 +35,7 @@ export type OverviewDashboardView = {
   lastBrowserScan: ScanSummaryView | null;
   lastDeliveredDigestAt: Date | null;
   discoveryWindowStartedAt: Date;
+  discoveryWindowBasis: "Digest cutoff" | "24-hour fallback";
   newStandardJobs: number;
   newGoalJobs: number;
   healthTotals: HealthTotals;
@@ -301,6 +302,8 @@ export async function loadOverviewDashboard(
     lastBrowserScan: terminalScanView(browser, browser ? (completeCounts.get(browser.id) ?? 0) : 0),
     lastDeliveredDigestAt: digest.lastDeliveredAt,
     discoveryWindowStartedAt: cutoff,
+    discoveryWindowBasis:
+      digest.greatestValidCutoff === null ? "24-hour fallback" : "Digest cutoff",
     newStandardJobs: counts.standardCount,
     newGoalJobs: counts.goalCount,
     healthTotals,

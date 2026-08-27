@@ -109,7 +109,7 @@ export default async function OverviewPage() {
           <StatCard
             label="Window started"
             value={formatDenverTimestamp(overview.discoveryWindowStartedAt)}
-            detail={overview.lastDeliveredDigestAt ? "Digest cutoff" : "24-hour fallback"}
+            detail={overview.discoveryWindowBasis}
           />
         </div>
       </section>

@@ -82,7 +82,10 @@ export type ScanPorts = {
     result: ScrapeResult;
     observedAt: Date;
     sourceScan: SourceScanRecord;
-  }): Promise<IngestSummary>;
+    health: SourceHealthUpdate;
+    lastSucceededAt?: Date;
+    lastJobCount?: number;
+  }): Promise<{ summary: IngestSummary; sourceHealthPersisted: boolean }>;
   /** Used for outcomes without ingestion and after a transactional ingestion rollback. */
   recordSourceScan(input: {
     fence: LightweightScanFence;
@@ -148,6 +151,7 @@ type SourceOutcome = {
   diagnostics: Diagnostic[];
   ingestSummary: IngestSummary | null;
   sourceScanPersisted: boolean;
+  sourceHealthPersisted: boolean;
   healthOutcome: HealthOutcome;
 };
 
@@ -336,6 +340,7 @@ function terminalFailure(error: unknown): SourceOutcome {
     diagnostics,
     ingestSummary: null,
     sourceScanPersisted: false,
+    sourceHealthPersisted: false,
     healthOutcome:
       error instanceof GlobalDeadlineError
         ? "neutral"
@@ -400,6 +405,7 @@ async function collectSourceOutcome(
         ],
         ingestSummary: null,
         sourceScanPersisted: false,
+        sourceHealthPersisted: false,
         healthOutcome: "failure",
       };
     }
@@ -413,6 +419,7 @@ async function collectSourceOutcome(
         diagnostics: [diagnostic("payload_invalid", "Adapter returned an invalid scrape payload")],
         ingestSummary: null,
         sourceScanPersisted: false,
+        sourceHealthPersisted: false,
         healthOutcome: "failure",
       };
     }
@@ -430,25 +437,29 @@ async function collectSourceOutcome(
       diagnostics: ingestibleResult.diagnostics,
       ingestSummary: null,
       sourceScanPersisted: false,
+      sourceHealthPersisted: false,
       healthOutcome,
     };
     const finishedAt = ports.now();
     try {
-      const summary = await ports.ingestResult({
+      const health = sourceHealth(source, healthOutcome);
+      const persisted = await ports.ingestResult({
         fence,
         source,
         result: ingestibleResult,
         observedAt: finishedAt,
-        sourceScan: sourceScanRecord(
-          source,
-          scanRunId,
-          startedAt,
-          finishedAt,
-          prepared,
-          sourceHealth(source, healthOutcome),
-        ),
+        sourceScan: sourceScanRecord(source, scanRunId, startedAt, finishedAt, prepared, health),
+        health,
+        ...(prepared.success
+          ? { lastSucceededAt: finishedAt, lastJobCount: ingestibleResult.jobs.length }
+          : {}),
       });
-      return { ...prepared, ingestSummary: summary, sourceScanPersisted: true };
+      return {
+        ...prepared,
+        ingestSummary: persisted.summary,
+        sourceScanPersisted: true,
+        sourceHealthPersisted: persisted.sourceHealthPersisted,
+      };
     } catch (error) {
       return {
         ...prepared,
@@ -491,22 +502,24 @@ async function scanOneSource(
         persistenceFailed = true;
       }
     }
-    try {
-      await ports.updateSourceHealth({
-        fence,
-        health: persistenceFailed ? sourceHealth(source, "failure") : health,
-        ...(outcome.success && !persistenceFailed
-          ? { lastSucceededAt: finishedAt, lastJobCount: outcome.result?.jobs.length ?? 0 }
-          : {}),
-      });
-    } catch {
-      persistenceFailed = true;
+    if (!outcome.sourceHealthPersisted) {
+      try {
+        await ports.updateSourceHealth({
+          fence,
+          health: persistenceFailed ? sourceHealth(source, "failure") : health,
+          ...(outcome.success && !persistenceFailed
+            ? { lastSucceededAt: finishedAt, lastJobCount: outcome.result?.jobs.length ?? 0 }
+            : {}),
+        });
+      } catch {
+        persistenceFailed = true;
+      }
     }
   } finally {
     try {
       await ports.releaseSourceLease({ sourceId: source.id, scanRunId });
     } catch {
-      persistenceFailed = true;
+      // Lease release is cleanup only. Durable source outcomes remain authoritative.
     }
   }
 

@@ -79,7 +79,7 @@ function ingestSummary(overrides: Partial<IngestSummary> = {}): IngestSummary {
 type FakeOptions = {
   sources?: LeasedScanSource[];
   scrape?: (input: SourceConfig) => Promise<ScrapeResult>;
-  ingest?: ScanPorts["ingestResult"];
+  ingest?: (input: Parameters<ScanPorts["ingestResult"]>[0]) => Promise<IngestSummary>;
   recordSourceScan?: ScanPorts["recordSourceScan"];
   updateSourceHealth?: ScanPorts["updateSourceHealth"];
   createRun?: ScanPorts["createRun"];
@@ -158,7 +158,7 @@ function fakePorts(options: FakeOptions = {}) {
       const summary = options.ingest ? await options.ingest(input) : ingestSummary();
       calls.ingested.push(input.result);
       calls.scans.push(input.sourceScan);
-      return summary;
+      return { summary, sourceHealthPersisted: false };
     },
     recordSourceScan:
       options.recordSourceScan ??

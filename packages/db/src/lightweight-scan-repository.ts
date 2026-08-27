@@ -1,13 +1,22 @@
 import type { IngestSummary } from "@job-monitor/core";
 import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import type { Database } from "./client";
+import type { SourceWithCompany } from "./company-source-repository";
 import {
   ingestScrapeResultWithSourceScanInTransaction,
   type IngestScrapeResultWithSourceScanInput,
 } from "./ingest-result";
 import type { JobTransaction } from "./job-repository";
 import type { RecordSourceScanInput } from "./scan-repository";
-import { scanRuns, sourceScans, sources, type SourceScan, type SourceStatus } from "./schema";
+import {
+  companies,
+  scanRuns,
+  sourceScans,
+  sources,
+  type Source,
+  type SourceScan,
+  type SourceStatus,
+} from "./schema";
 
 export type LightweightScanFence = {
   scanRunId: string;
@@ -39,10 +48,13 @@ export type LightweightSourceHealthInput = {
   lastJobCount?: number;
 };
 
+export type LightweightIngestWithHealthInput = LightweightIngestInput &
+  Omit<LightweightSourceHealthInput, "fence">;
+
 async function requireLightweightFence(
   tx: JobTransaction,
   fence: LightweightScanFence,
-): Promise<void> {
+): Promise<Source> {
   const [run] = await tx
     .select({ runtime: scanRuns.runtime, status: scanRuns.status })
     .from(scanRuns)
@@ -58,7 +70,7 @@ async function requireLightweightFence(
   }
 
   const [source] = await tx
-    .select({ id: sources.id })
+    .select()
     .from(sources)
     .where(
       and(
@@ -74,6 +86,21 @@ async function requireLightweightFence(
     .limit(1)
     .for("update");
   if (!source) throw new LightweightScanConflictError("source_lease_inactive");
+  return source;
+}
+
+async function currentSourceWithLockedCompany(
+  tx: JobTransaction,
+  source: Source,
+): Promise<SourceWithCompany> {
+  const [company] = await tx
+    .select()
+    .from(companies)
+    .where(and(eq(companies.id, source.companyId), isNull(companies.archivedAt)))
+    .limit(1)
+    .for("update");
+  if (!company) throw new LightweightScanConflictError("source_lease_inactive");
+  return { ...source, company };
 }
 
 export async function markLightweightSourceAttemptedInTransaction(
@@ -101,10 +128,11 @@ export async function ingestLightweightScrapeResultWithSourceScanInTransaction(
   if (input.source.id !== input.fence.sourceId) {
     throw new Error(`lightweight source mismatch: ${input.source.id}`);
   }
-  await requireLightweightFence(tx, input.fence);
+  const source = await requireLightweightFence(tx, input.fence);
+  const current = await currentSourceWithLockedCompany(tx, source);
   return ingestScrapeResultWithSourceScanInTransaction(tx, {
     scanRunId: input.fence.scanRunId,
-    source: input.source,
+    source: current,
     result: input.result,
     observedAt: input.observedAt,
     sourceScan: input.sourceScan,
@@ -117,6 +145,29 @@ export async function ingestLightweightScrapeResultWithSourceScan(
 ): Promise<{ sourceScan: SourceScan; summary: IngestSummary }> {
   return db.transaction((tx) =>
     ingestLightweightScrapeResultWithSourceScanInTransaction(tx, input),
+  );
+}
+
+export async function ingestLightweightScrapeResultWithSourceScanAndHealthInTransaction(
+  tx: JobTransaction,
+  input: LightweightIngestWithHealthInput,
+): Promise<{ sourceScan: SourceScan; summary: IngestSummary }> {
+  const persisted = await ingestLightweightScrapeResultWithSourceScanInTransaction(tx, input);
+  await updateLightweightSourceHealthInTransaction(tx, {
+    fence: input.fence,
+    health: input.health,
+    ...(input.lastSucceededAt === undefined ? {} : { lastSucceededAt: input.lastSucceededAt }),
+    ...(input.lastJobCount === undefined ? {} : { lastJobCount: input.lastJobCount }),
+  });
+  return persisted;
+}
+
+export async function ingestLightweightScrapeResultWithSourceScanAndHealth(
+  db: Database,
+  input: LightweightIngestWithHealthInput,
+): Promise<{ sourceScan: SourceScan; summary: IngestSummary }> {
+  return db.transaction((tx) =>
+    ingestLightweightScrapeResultWithSourceScanAndHealthInTransaction(tx, input),
   );
 }
 

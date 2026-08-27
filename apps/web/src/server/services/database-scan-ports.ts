@@ -3,7 +3,7 @@ import {
   completeScanRun,
   createScanRun,
   finalizeStaleBrowserRun as finalizeStaleBrowserRunInDatabase,
-  ingestLightweightScrapeResultWithSourceScan,
+  ingestLightweightScrapeResultWithSourceScanAndHealth,
   leaseSources,
   listStaleBrowserRunIds,
   markLightweightSourceAttempted,
@@ -77,11 +77,14 @@ export function createDatabaseScanPorts(
     async ingestResult(input) {
       const source = leasedRows.get(sourceKey(input.fence.scanRunId, input.source.id));
       if (!source) throw new Error(`leased source context not found: ${input.source.id}`);
-      const { summary } = await ingestLightweightScrapeResultWithSourceScan(db, {
+      const { summary } = await ingestLightweightScrapeResultWithSourceScanAndHealth(db, {
         fence: input.fence,
         source,
         result: input.result,
         observedAt: input.observedAt,
+        health: input.health,
+        ...(input.lastSucceededAt === undefined ? {} : { lastSucceededAt: input.lastSucceededAt }),
+        ...(input.lastJobCount === undefined ? {} : { lastJobCount: input.lastJobCount }),
         sourceScan: {
           adapterType: input.sourceScan.adapterType,
           startedAt: input.sourceScan.startedAt,
@@ -93,7 +96,7 @@ export function createDatabaseScanPorts(
           diagnostics: input.sourceScan.diagnostics,
         },
       });
-      return summary;
+      return { summary, sourceHealthPersisted: true };
     },
     async recordSourceScan(input) {
       await recordLightweightSourceScan(db, {

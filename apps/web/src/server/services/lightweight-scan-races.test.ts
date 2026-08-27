@@ -11,6 +11,7 @@ import {
   jobVersions,
   leaseSources,
   ingestLightweightScrapeResultWithSourceScan,
+  ingestLightweightScrapeResultWithSourceScanAndHealth,
   ingestLightweightScrapeResultWithSourceScanInTransaction,
   LightweightScanConflictError,
   markLightweightSourceAttempted,
@@ -27,6 +28,9 @@ import {
 } from "@job-monitor/db";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { applyMigrations, testDb, truncateAll } from "../../../../../scripts/test-database";
+import { createAdapterRegistry } from "../adapter-registry";
+import { createDatabaseScanPorts } from "./database-scan-ports";
+import { runLightweightScan, type ScanPorts } from "./run-lightweight-scan";
 import {
   applySourceOverride,
   pauseSourceById,
@@ -65,6 +69,14 @@ function scrapedJob(): ScrapedJob {
 function validated(value: string): ValidatedUrl {
   const url = new URL(value);
   return { url, hostname: url.hostname, addresses: ["8.8.8.8"] };
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((ready) => {
+    resolve = ready;
+  });
+  return { promise, resolve };
 }
 
 async function createFixture(label: string): Promise<Fixture> {
@@ -139,18 +151,118 @@ function createPeerDatabase(): Database {
 }
 
 async function waitForBlockedSourceQuery(observer: Database): Promise<void> {
+  await waitForBlockedQuery(observer, "sources");
+}
+
+async function waitForBlockedQuery(observer: Database, relation: string): Promise<void> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const [row] = await observer.$client<{ blocked: number }[]>`
       select count(*)::int as blocked
       from pg_stat_activity
       where datname = current_database()
+        and pid <> pg_backend_pid()
         and wait_event_type = 'Lock'
-        and query ilike '%sources%'
+        and query ilike ${`%${relation}%`}
     `;
     if ((row?.blocked ?? 0) > 0) return;
     await new Promise<void>((resolve) => setTimeout(resolve, 5));
   }
-  throw new Error("timed out waiting for source row lock contention");
+  throw new Error(`timed out waiting for ${relation} lock contention`);
+}
+
+async function editCompanyKind(
+  db: Database,
+  source: SourceWithCompany,
+  companyKind: "standard" | "goal",
+) {
+  return updateSourceFromUrlWithDependencies(
+    {
+      sourceId: source.id,
+      companyName: source.company.name,
+      companyKind,
+      sourceName: source.name,
+      url: `${source.url}/`,
+    },
+    {
+      db,
+      validateUrl: async (url) => validated(url),
+      detect: async () => {
+        throw new Error("canonical-equivalent metadata edit must not redetect");
+      },
+    },
+  );
+}
+
+async function createProductionSource(
+  label: string,
+  companyId?: string,
+): Promise<SourceWithCompany> {
+  const resolvedCompanyId =
+    companyId ??
+    (
+      await createCompany(testDb, {
+        name: label,
+        kind: "standard",
+      })
+    ).id;
+  const source = await createSource(testDb, {
+    companyId: resolvedCompanyId,
+    name: `${label} careers`,
+    url: `https://example.com/${label.toLowerCase().replaceAll(" ", "-")}`,
+    adapterType: "greenhouse",
+    adapterConfig: { boardToken: label.toLowerCase().replaceAll(" ", "-") },
+    runtime: "vercel",
+  });
+  const loaded = await findSourceWithCompanyById(testDb, source.id);
+  if (!loaded) throw new Error("production source fixture missing");
+  return loaded;
+}
+
+function productionAdapters(
+  observedAt: Date,
+  beforeResult: () => Promise<void> = async () => undefined,
+) {
+  return createAdapterRegistry([
+    {
+      adapterType: "greenhouse",
+      version: "greenhouse-v1",
+      detect: async () => null,
+      scrape: async (leased) => {
+        await beforeResult();
+        return {
+          sourceId: leased.id,
+          adapterVersion: "greenhouse-v1",
+          startedAt: new Date(observedAt.getTime() - 1_000).toISOString(),
+          finishedAt: observedAt.toISOString(),
+          complete: true,
+          emptyResultConfirmed: false,
+          jobs: [scrapedJob()],
+          diagnostics: [],
+        };
+      },
+    },
+  ]);
+}
+
+function startProductionScan(
+  db: Database,
+  sourceId: string,
+  observedAt: Date,
+  adapters = productionAdapters(observedAt),
+) {
+  return runLightweightScan({
+    trigger: "manual",
+    slot: "manual",
+    requestedSourceId: sourceId,
+    now: observedAt,
+    deadlineMs: 240_000,
+    concurrency: 1,
+    ports: createDatabaseScanPorts(db, {
+      adapters,
+      now: () => observedAt,
+      randomId: () => `production-race-${sourceId}`,
+    }),
+  });
 }
 
 function fallbackInput(fixture: Fixture) {
@@ -177,6 +289,18 @@ async function expectFenceRejectedEverywhere(fixture: Fixture): Promise<void> {
     }),
   );
   await conflict(ingestLightweightScrapeResultWithSourceScan(testDb, fixture.input));
+  await conflict(
+    ingestLightweightScrapeResultWithSourceScanAndHealth(testDb, {
+      ...fixture.input,
+      health: {
+        status: "healthy",
+        consecutiveFailures: 0,
+        consecutiveBudgetFailures: 0,
+      },
+      lastSucceededAt: fixture.observedAt,
+      lastJobCount: 1,
+    }),
+  );
   await conflict(recordLightweightSourceScan(testDb, fallbackInput(fixture)));
   await conflict(
     updateLightweightSourceHealth(testDb, {
@@ -250,7 +374,18 @@ describe("lightweight durable-write fence", () => {
       },
     };
 
-    await expect(ingestLightweightScrapeResultWithSourceScan(testDb, invalid)).rejects.toThrow();
+    await expect(
+      ingestLightweightScrapeResultWithSourceScanAndHealth(testDb, {
+        ...invalid,
+        health: {
+          status: "healthy",
+          consecutiveFailures: 0,
+          consecutiveBudgetFailures: 0,
+        },
+        lastSucceededAt: fixture.observedAt,
+        lastJobCount: 1,
+      }),
+    ).rejects.toThrow();
     await recordLightweightSourceScan(testDb, fallbackInput(fixture));
     await updateLightweightSourceHealth(testDb, {
       fence: fixture.input.fence,
@@ -274,6 +409,214 @@ describe("lightweight durable-write fence", () => {
       lastJobCount: null,
       leaseOwner: fixture.scanRunId,
     });
+  });
+});
+
+describe("production lightweight orchestration races", () => {
+  it("keeps a complete durable ingest successful when pause commits before cleanup", async () => {
+    const company = await createCompany(testDb, {
+      name: "Production outcome race",
+      kind: "standard",
+    });
+    const source = await createSource(testDb, {
+      companyId: company.id,
+      name: "Production outcome careers",
+      url: "https://example.com/production-outcome",
+      adapterType: "greenhouse",
+      adapterConfig: { boardToken: "production-outcome" },
+      runtime: "vercel",
+    });
+    const scanDb = createPeerDatabase();
+    const mutator = createPeerDatabase();
+    const ingestCommitted = deferred();
+    const allowCleanup = deferred();
+    const observedAt = new Date();
+    const adapters = createAdapterRegistry([
+      {
+        adapterType: "greenhouse",
+        version: "greenhouse-v1",
+        detect: async () => null,
+        scrape: async (leased) => ({
+          sourceId: leased.id,
+          adapterVersion: "greenhouse-v1",
+          startedAt: new Date(observedAt.getTime() - 1_000).toISOString(),
+          finishedAt: observedAt.toISOString(),
+          complete: true,
+          emptyResultConfirmed: false,
+          jobs: [scrapedJob()],
+          diagnostics: [],
+        }),
+      },
+    ]);
+    const productionPorts = createDatabaseScanPorts(scanDb, {
+      adapters,
+      now: () => observedAt,
+      randomId: () => "production-outcome-race",
+    });
+    const ports: ScanPorts = {
+      ...productionPorts,
+      async ingestResult(input) {
+        const summary = await productionPorts.ingestResult(input);
+        ingestCommitted.resolve();
+        await allowCleanup.promise;
+        return summary;
+      },
+    };
+
+    try {
+      const running = runLightweightScan({
+        trigger: "manual",
+        slot: "manual",
+        requestedSourceId: source.id,
+        now: observedAt,
+        deadlineMs: 240_000,
+        concurrency: 1,
+        ports,
+      });
+      await ingestCommitted.promise;
+      await pauseSourceById(mutator, source.id);
+      allowCleanup.resolve();
+
+      const summary = await running;
+      expect(summary).toMatchObject({
+        skipped: false,
+        sourcesSucceeded: 1,
+        sourcesFailed: 0,
+      });
+      expect(summary.newApplyNowJobIds).toHaveLength(1);
+      expect(summary.newGoalJobIds).toEqual([]);
+
+      const [run] = await testDb.select().from(scanRuns);
+      expect(run).toMatchObject({
+        id: summary.scanRunId,
+        status: "complete",
+        completedSources: 1,
+        summary: expect.objectContaining({
+          sourcesSucceeded: 1,
+          sourcesFailed: 0,
+        }),
+      });
+      expect(await testDb.select().from(sourceScans)).toEqual([
+        expect.objectContaining({ scanRunId: summary.scanRunId, complete: true }),
+      ]);
+      expect(await testDb.$count(jobs)).toBe(1);
+      expect(await testDb.$count(jobVersions)).toBe(1);
+      expect(await testDb.$count(jobEvents)).toBe(1);
+      expect(await findSourceWithCompanyById(testDb, source.id)).toMatchObject({
+        active: false,
+        status: "paused",
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        lastSucceededAt: observedAt,
+        lastJobCount: 1,
+        lastMatchAt: observedAt,
+      });
+    } finally {
+      allowCleanup.resolve();
+      await scanDb.close();
+      await mutator.close();
+    }
+  });
+
+  it.each([
+    { label: "the leased source", editSibling: false },
+    { label: "a sibling source", editSibling: true },
+  ])(
+    "uses the current goal-company kind when $label metadata edit commits before ingestion",
+    async ({ editSibling }) => {
+      const target = await createProductionSource(
+        editSibling ? "Sibling target" : "Same-source target",
+      );
+      const edited = editSibling
+        ? await createProductionSource("Sibling editor", target.companyId)
+        : target;
+      const scanDb = createPeerDatabase();
+      const mutator = createPeerDatabase();
+      const scrapeStarted = deferred();
+      const allowResult = deferred();
+      const observedAt = new Date();
+      const adapters = productionAdapters(observedAt, async () => {
+        scrapeStarted.resolve();
+        await allowResult.promise;
+      });
+
+      try {
+        const running = startProductionScan(scanDb, target.id, observedAt, adapters);
+        await scrapeStarted.promise;
+        await editCompanyKind(mutator, edited, "goal");
+        expect(await findSourceWithCompanyById(testDb, target.id)).toMatchObject({
+          company: { kind: "goal" },
+          leaseOwner: expect.any(String),
+        });
+        allowResult.resolve();
+
+        const summary = await running;
+        expect(summary.newApplyNowJobIds).toEqual([]);
+        expect(summary.newGoalJobIds).toHaveLength(1);
+        expect(await testDb.select().from(jobs)).toEqual([
+          expect.objectContaining({ matchCategory: "goal" }),
+        ]);
+        expect(await testDb.select().from(jobEvents)).toEqual([
+          expect.objectContaining({ eventType: "discovered", matchCategory: "goal" }),
+        ]);
+      } finally {
+        allowResult.resolve();
+        await scanDb.close();
+        await mutator.close();
+      }
+    },
+  );
+
+  it("locks the current company behind ingestion before a sibling edit can change its kind", async () => {
+    const target = await createProductionSource("Ingestion-first target");
+    const sibling = await createProductionSource("Ingestion-first sibling", target.companyId);
+    const blocker = createPeerDatabase();
+    const scanDb = createPeerDatabase();
+    const mutator = createPeerDatabase();
+    const observer = createPeerDatabase();
+    const observedAt = new Date();
+    let running!: ReturnType<typeof startProductionScan>;
+    let editing!: ReturnType<typeof editCompanyKind>;
+    let blockedObservation!: Promise<"blocked" | "not-blocked">;
+    let editState: "blocked" | "settled" | undefined;
+
+    try {
+      await blocker.$client.begin(async (transaction) => {
+        await transaction.unsafe('lock table "job_events" in access exclusive mode');
+        running = startProductionScan(scanDb, target.id, observedAt);
+        await waitForBlockedQuery(observer, "job_events");
+
+        editing = editCompanyKind(mutator, sibling, "goal");
+        blockedObservation = waitForBlockedQuery(observer, "companies").then(
+          () => "blocked",
+          () => "not-blocked",
+        );
+        editState = await Promise.race([
+          editing.then(() => "settled" as const),
+          blockedObservation,
+        ]);
+      });
+
+      const [summary] = await Promise.all([running, editing]);
+      await blockedObservation;
+      expect(editState).toBe("blocked");
+      expect(summary.newApplyNowJobIds).toHaveLength(1);
+      expect(summary.newGoalJobIds).toEqual([]);
+      expect(await testDb.select().from(jobs)).toEqual([
+        expect.objectContaining({ matchCategory: "apply_now" }),
+      ]);
+      expect(await testDb.select().from(jobEvents)).toEqual([
+        expect.objectContaining({ eventType: "discovered", matchCategory: "apply_now" }),
+      ]);
+      expect(await findSourceWithCompanyById(testDb, target.id)).toMatchObject({
+        company: { kind: "goal" },
+      });
+    } finally {
+      await blocker.close();
+      await scanDb.close();
+      await mutator.close();
+      await observer.close();
+    }
   });
 });
 
