@@ -140,6 +140,24 @@ export async function createCompany(
   return existing;
 }
 
+export async function updateCompany(
+  db: Database,
+  id: string,
+  patch: Partial<Pick<Company, "name" | "kind" | "notes">>,
+): Promise<Company> {
+  const [updated] = await db
+    .update(companies)
+    .set({
+      ...patch,
+      ...(patch.name === undefined ? {} : { name: normalizedCompanyName(patch.name) }),
+      updatedAt: new Date(),
+    })
+    .where(and(eq(companies.id, id), isNull(companies.archivedAt)))
+    .returning();
+  if (!updated) throw new Error(`company not found: ${id}`);
+  return updated;
+}
+
 export async function createSource(db: Database, input: CreateSourceInput): Promise<Source> {
   const [created] = await db
     .insert(sources)
