@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
-  completeScanRun,
   createScanRun,
+  finalizeLightweightScanRun,
   finalizeStaleBrowserRun as finalizeStaleBrowserRunInDatabase,
   ingestLightweightScrapeResultWithSourceScanAndHealth,
   leaseSources,
@@ -124,12 +124,11 @@ export function createDatabaseScanPorts(
       }
     },
     async completeRun(input) {
-      await completeScanRun(db, {
-        id: input.scanRunId,
-        status: input.status,
+      const { summary } = await finalizeLightweightScanRun(db, {
+        scanRunId: input.scanRunId,
         finishedAt: input.finishedAt,
-        summary: input.summary,
       });
+      return summary;
     },
   };
 }

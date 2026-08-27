@@ -8,7 +8,12 @@ import {
   type ScrapeResult,
   type SourceConfig,
 } from "@job-monitor/core";
-import type { LightweightScanFence, ScanStatus, SourceStatus } from "@job-monitor/db";
+import type {
+  LightweightScanFence,
+  LightweightScanRunSummary,
+  ScanStatus,
+  SourceStatus,
+} from "@job-monitor/db";
 import pLimit from "p-limit";
 import type { AdapterRegistry } from "../adapter-registry";
 import {
@@ -98,13 +103,8 @@ export type ScanPorts = {
     lastJobCount?: number;
   }): Promise<void>;
   releaseSourceLease(input: { sourceId: string; scanRunId: string }): Promise<void>;
-  /** Terminal counts are derived from durable leases and source scans by the persistence port. */
-  completeRun(input: {
-    scanRunId: string;
-    status: "complete" | "partial" | "failed";
-    finishedAt: Date;
-    summary: Omit<ScanSummary, "scanRunId" | "skipped">;
-  }): Promise<void>;
+  /** Returns the authoritative terminal summary derived and persisted by the database. */
+  completeRun(input: { scanRunId: string; finishedAt: Date }): Promise<LightweightScanRunSummary>;
 };
 
 export type RunLightweightScanInput = (ScheduledScanInput | ManualScanInput) & {
@@ -527,12 +527,6 @@ async function scanOneSource(
   return outcome;
 }
 
-function runStatus(succeeded: number, failed: number): "complete" | "partial" | "failed" {
-  if (failed === 0) return "complete";
-  if (succeeded === 0) return "failed";
-  return "partial";
-}
-
 function emptySummary(scanRunId: string, skipped: boolean): ScanSummary {
   return {
     scanRunId,
@@ -552,25 +546,19 @@ function safeNow(ports: ScanPorts, fallback: Date): Date {
   }
 }
 
-async function bestEffortFailRun(
+async function bestEffortFinalizeRun(
   ports: ScanPorts,
   scanRunId: string,
   fallbackTime: Date,
-): Promise<void> {
+): Promise<LightweightScanRunSummary | null> {
   try {
-    await ports.completeRun({
+    return await ports.completeRun({
       scanRunId,
-      status: "failed",
       finishedAt: safeNow(ports, fallbackTime),
-      summary: {
-        sourcesSucceeded: 0,
-        sourcesFailed: 0,
-        newApplyNowJobIds: [],
-        newGoalJobIds: [],
-      },
     });
   } catch {
     // The original failure remains authoritative; a later maintenance pass can recover this run.
+    return null;
   }
 }
 
@@ -588,13 +576,16 @@ export async function runLightweightScan(input: RunLightweightScanInput): Promis
     startedAt: input.now,
   });
   if (!created.created) {
+    let terminalSummary: LightweightScanRunSummary | null = null;
     if (
-      created.status === "running" &&
+      created.status !== "running" ||
       safeNow(input.ports, input.now).getTime() >= created.startedAt.getTime() + limits.deadlineMs
     ) {
-      await bestEffortFailRun(input.ports, created.scanRunId, input.now);
+      terminalSummary = await bestEffortFinalizeRun(input.ports, created.scanRunId, input.now);
     }
-    return emptySummary(created.scanRunId, true);
+    return terminalSummary
+      ? { scanRunId: created.scanRunId, skipped: true, ...terminalSummary }
+      : emptySummary(created.scanRunId, true);
   }
 
   try {
@@ -617,36 +608,13 @@ export async function runLightweightScan(input: RunLightweightScanInput): Promis
     );
     const rejected = settled.find((entry) => entry.status === "rejected");
     if (rejected?.status === "rejected") throw rejected.reason;
-    const outcomes = settled
-      .filter(
-        (entry): entry is PromiseFulfilledResult<SourceOutcome> => entry.status === "fulfilled",
-      )
-      .map(({ value }) => value);
-
-    const applyNow = new Set<string>();
-    const goal = new Set<string>();
-    let sourcesSucceeded = 0;
-    for (const outcome of outcomes) {
-      if (outcome.success) sourcesSucceeded += 1;
-      for (const id of outcome.ingestSummary?.newApplyNowJobIds ?? []) applyNow.add(id);
-      for (const id of outcome.ingestSummary?.newGoalJobIds ?? []) goal.add(id);
-    }
-    const sourcesFailed = outcomes.length - sourcesSucceeded;
-    const summary = {
-      sourcesSucceeded,
-      sourcesFailed,
-      newApplyNowJobIds: [...applyNow],
-      newGoalJobIds: [...goal],
-    };
-    await input.ports.completeRun({
+    const summary = await input.ports.completeRun({
       scanRunId: created.scanRunId,
-      status: runStatus(sourcesSucceeded, sourcesFailed),
       finishedAt: input.ports.now(),
-      summary,
     });
     return { scanRunId: created.scanRunId, skipped: false, ...summary };
   } catch (error) {
-    await bestEffortFailRun(input.ports, created.scanRunId, input.now);
+    await bestEffortFinalizeRun(input.ports, created.scanRunId, input.now);
     throw error;
   }
 }

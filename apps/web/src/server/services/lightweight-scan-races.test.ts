@@ -265,6 +265,25 @@ function startProductionScan(
   });
 }
 
+function startScheduledProductionScan(
+  db: Database,
+  sourceId: string,
+  observedAt: Date,
+  adapters = productionAdapters(observedAt),
+) {
+  return runLightweightScan({
+    trigger: "schedule",
+    slot: "morning-scan",
+    now: observedAt,
+    deadlineMs: 240_000,
+    concurrency: 1,
+    ports: createDatabaseScanPorts(db, {
+      adapters,
+      now: () => observedAt,
+    }),
+  });
+}
+
 function fallbackInput(fixture: Fixture) {
   return {
     fence: fixture.input.fence,
@@ -413,6 +432,146 @@ describe("lightweight durable-write fence", () => {
 });
 
 describe("production lightweight orchestration races", () => {
+  it("returns one durable successful result when stale finalization queues behind ingestion", async () => {
+    const target = await createProductionSource("Durable ingest-first finalization");
+    const startedAt = new Date();
+    const staleAt = new Date(startedAt.getTime() + 240_000);
+    const blocker = createPeerDatabase();
+    const ingester = createPeerDatabase();
+    const duplicate = createPeerDatabase();
+    const observer = createPeerDatabase();
+    let originalRun!: ReturnType<typeof startScheduledProductionScan>;
+    let duplicateRun!: ReturnType<typeof startScheduledProductionScan>;
+
+    try {
+      await blocker.$client.begin(async (transaction) => {
+        await transaction.unsafe('lock table "job_events" in access exclusive mode');
+        originalRun = startScheduledProductionScan(ingester, target.id, startedAt);
+        await waitForBlockedQuery(observer, "job_events");
+
+        duplicateRun = startScheduledProductionScan(duplicate, target.id, staleAt);
+        await waitForBlockedQuery(observer, "scan_runs");
+      });
+
+      const [original, staleDuplicate] = await Promise.all([originalRun, duplicateRun]);
+      const [run] = await testDb.select().from(scanRuns);
+      const [event] = await testDb.select().from(jobEvents);
+      if (!event) throw new Error("durable event missing");
+
+      expect(original).toEqual({
+        scanRunId: run?.id,
+        skipped: false,
+        sourcesSucceeded: 1,
+        sourcesFailed: 0,
+        newApplyNowJobIds: [event.jobId],
+        newGoalJobIds: [],
+      });
+      expect(staleDuplicate).toEqual({ ...original, skipped: true });
+      expect(run).toMatchObject({
+        status: "complete",
+        expectedSources: 1,
+        completedSources: 1,
+        summary: {
+          sourcesSucceeded: 1,
+          sourcesFailed: 0,
+          newApplyNowJobIds: [event.jobId],
+          newGoalJobIds: [],
+        },
+      });
+      expect(await testDb.select().from(sourceScans)).toEqual([
+        expect.objectContaining({ scanRunId: run?.id, sourceId: target.id, complete: true }),
+      ]);
+      expect(await testDb.$count(jobs)).toBe(1);
+      expect(await testDb.$count(jobVersions)).toBe(1);
+      expect(await testDb.$count(jobEvents)).toBe(1);
+      expect(await findSourceWithCompanyById(testDb, target.id)).toMatchObject({
+        status: "healthy",
+        lastSucceededAt: startedAt,
+        lastJobCount: 1,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      });
+    } finally {
+      await blocker.close();
+      await ingester.close();
+      await duplicate.close();
+      await observer.close();
+    }
+  });
+
+  it("returns one durable failure when stale finalization locks the run before ingestion", async () => {
+    const target = await createProductionSource("Durable terminal-first finalization");
+    const startedAt = new Date();
+    const staleAt = new Date(startedAt.getTime() + 240_000);
+    const scrapeStarted = deferred();
+    const allowResult = deferred();
+    const blocker = createPeerDatabase();
+    const ingester = createPeerDatabase();
+    const duplicate = createPeerDatabase();
+    const observer = createPeerDatabase();
+    const adapters = productionAdapters(startedAt, async () => {
+      scrapeStarted.resolve();
+      await allowResult.promise;
+    });
+    let duplicateRun!: ReturnType<typeof startScheduledProductionScan>;
+
+    try {
+      const originalRun = startScheduledProductionScan(ingester, target.id, startedAt, adapters);
+      await scrapeStarted.promise;
+
+      await blocker.$client.begin(async (transaction) => {
+        await transaction.unsafe('lock table "source_scans" in access exclusive mode');
+        duplicateRun = startScheduledProductionScan(duplicate, target.id, staleAt);
+        await waitForBlockedQuery(observer, "source_scans");
+
+        allowResult.resolve();
+        await waitForBlockedQuery(observer, "scan_runs");
+      });
+
+      const [original, staleDuplicate] = await Promise.all([originalRun, duplicateRun]);
+      const [run] = await testDb.select().from(scanRuns);
+
+      expect(original).toEqual({
+        scanRunId: run?.id,
+        skipped: false,
+        sourcesSucceeded: 0,
+        sourcesFailed: 1,
+        newApplyNowJobIds: [],
+        newGoalJobIds: [],
+      });
+      expect(staleDuplicate).toEqual({ ...original, skipped: true });
+      expect(run).toMatchObject({
+        status: "failed",
+        expectedSources: 1,
+        completedSources: 0,
+        summary: {
+          sourcesSucceeded: 0,
+          sourcesFailed: 1,
+          newApplyNowJobIds: [],
+          newGoalJobIds: [],
+        },
+      });
+      expect(await testDb.$count(sourceScans)).toBe(0);
+      expect(await testDb.$count(jobs)).toBe(0);
+      expect(await testDb.$count(jobVersions)).toBe(0);
+      expect(await testDb.$count(jobEvents)).toBe(0);
+      expect(await findSourceWithCompanyById(testDb, target.id)).toMatchObject({
+        status: "healthy",
+        lastAttemptedAt: startedAt,
+        lastSucceededAt: null,
+        lastJobCount: null,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      });
+    } finally {
+      allowResult.resolve();
+      await blocker.close();
+      await ingester.close();
+      await duplicate.close();
+      await observer.close();
+    }
+  });
+
   it("keeps a complete durable ingest successful when pause commits before cleanup", async () => {
     const company = await createCompany(testDb, {
       name: "Production outcome race",

@@ -1,4 +1,5 @@
 import type { IngestSummary, ScrapeResult, SourceConfig } from "@job-monitor/core";
+import type { LightweightScanRunSummary } from "@job-monitor/db";
 import { describe, expect, it, vi } from "vitest";
 import { createAdapterRegistry } from "../adapter-registry";
 import {
@@ -85,7 +86,9 @@ type FakeOptions = {
   createRun?: ScanPorts["createRun"];
   leaseSources?: ScanPorts["leaseSources"];
   markSourceAttempted?: ScanPorts["markSourceAttempted"];
-  completeRun?: ScanPorts["completeRun"];
+  completeRun?: (
+    input: Parameters<ScanPorts["completeRun"]>[0],
+  ) => Promise<LightweightScanRunSummary | void>;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
 };
@@ -94,6 +97,8 @@ function fakePorts(options: FakeOptions = {}) {
   let currentMs = Date.parse("2026-08-26T12:10:00.000Z");
   let manualSequence = 0;
   const createdKeys = new Set<string>();
+  const expectedSources = new Map<string, number>();
+  const durableIngestSummaries: Array<{ scanRunId: string; summary: IngestSummary }> = [];
   const calls = {
     order: [] as string[],
     runKeys: [] as string[],
@@ -139,16 +144,20 @@ function fakePorts(options: FakeOptions = {}) {
           startedAt: input.startedAt,
         };
       }),
-    leaseSources:
-      options.leaseSources ??
-      (async (input) => {
-        calls.order.push("lease-sources");
-        calls.leases.push(input);
-        const available = options.sources ?? [source(SOURCE_IDS[0])];
-        return input.requestedSourceId
-          ? available.filter(({ id }) => id === input.requestedSourceId)
-          : available.slice(0, input.limit);
-      }),
+    leaseSources: async (input) => {
+      calls.order.push("lease-sources");
+      calls.leases.push(input);
+      const leased = options.leaseSources
+        ? await options.leaseSources(input)
+        : (() => {
+            const available = options.sources ?? [source(SOURCE_IDS[0])];
+            return input.requestedSourceId
+              ? available.filter(({ id }) => id === input.requestedSourceId)
+              : available.slice(0, input.limit);
+          })();
+      expectedSources.set(input.scanRunId, leased.length);
+      return leased;
+    },
     markSourceAttempted:
       options.markSourceAttempted ??
       (async ({ fence }) => {
@@ -156,6 +165,7 @@ function fakePorts(options: FakeOptions = {}) {
       }),
     ingestResult: async (input) => {
       const summary = options.ingest ? await options.ingest(input) : ingestSummary();
+      durableIngestSummaries.push({ scanRunId: input.fence.scanRunId, summary });
       calls.ingested.push(input.result);
       calls.scans.push(input.sourceScan);
       return { summary, sourceHealthPersisted: false };
@@ -175,7 +185,24 @@ function fakePorts(options: FakeOptions = {}) {
     },
     completeRun: async (input) => {
       calls.completions.push(input);
-      await options.completeRun?.(input);
+      const configured = await options.completeRun?.(input);
+      if (configured) return configured;
+      const sourcesSucceeded = Math.min(
+        calls.scans.filter(({ scanRunId, complete }) => scanRunId === input.scanRunId && complete)
+          .length,
+        expectedSources.get(input.scanRunId) ?? 0,
+      );
+      const summaries = durableIngestSummaries
+        .filter(({ scanRunId }) => scanRunId === input.scanRunId)
+        .map(({ summary }) => summary);
+      return {
+        sourcesSucceeded,
+        sourcesFailed: Math.max(0, (expectedSources.get(input.scanRunId) ?? 0) - sourcesSucceeded),
+        newApplyNowJobIds: [
+          ...new Set(summaries.flatMap(({ newApplyNowJobIds }) => newApplyNowJobIds)),
+        ].sort(),
+        newGoalJobIds: [...new Set(summaries.flatMap(({ newGoalJobIds }) => newGoalJobIds))].sort(),
+      };
     },
   };
   return {
@@ -237,7 +264,7 @@ describe("runLightweightScan", () => {
     ]);
   });
 
-  it("terminally fails a stale duplicate scheduled run instead of leaving it running", async () => {
+  it("durably finalizes a stale duplicate scheduled run instead of leaving it running", async () => {
     const fake = fakePorts({
       createRun: async () => ({
         created: false,
@@ -249,8 +276,12 @@ describe("runLightweightScan", () => {
 
     const summary = await runLightweightScan(scheduledInput(fake.ports));
 
-    expect(summary.skipped).toBe(true);
-    expect(fake.calls.completions[0]).toMatchObject({ status: "failed" });
+    expect(summary).toMatchObject({ skipped: true, sourcesSucceeded: 0, sourcesFailed: 0 });
+    expect(fake.calls.completions[0]).toMatchObject({
+      scanRunId: "20000000-0000-4000-8000-000000000001",
+    });
+    expect(fake.calls.completions[0]).not.toHaveProperty("status");
+    expect(fake.calls.completions[0]).not.toHaveProperty("summary");
     expect(fake.calls.completions[0]).not.toHaveProperty("expectedSources");
     expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
   });
@@ -265,7 +296,9 @@ describe("runLightweightScan", () => {
     await expect(runLightweightScan(scheduledInput(fake.ports))).rejects.toThrow(
       "lease query failed",
     );
-    expect(fake.calls.completions[0]).toMatchObject({ status: "failed" });
+    expect(fake.calls.completions).toHaveLength(1);
+    expect(fake.calls.completions[0]).not.toHaveProperty("status");
+    expect(fake.calls.completions[0]).not.toHaveProperty("summary");
     expect(fake.calls.completions[0]).not.toHaveProperty("expectedSources");
     expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
   });
@@ -281,7 +314,9 @@ describe("runLightweightScan", () => {
     expect(fake.calls.scans).toHaveLength(1);
     expect(fake.calls.health).toHaveLength(1);
     expect(fake.calls.releases).toEqual([SOURCE_IDS[0]]);
-    expect(fake.calls.completions[0]).toMatchObject({ status: "failed" });
+    expect(fake.calls.completions).toHaveLength(1);
+    expect(fake.calls.completions[0]).not.toHaveProperty("status");
+    expect(fake.calls.completions[0]).not.toHaveProperty("summary");
     expect(fake.calls.completions[0]).not.toHaveProperty("expectedSources");
     expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
   });
@@ -314,7 +349,7 @@ describe("runLightweightScan", () => {
     expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
   });
 
-  it("omits caller counts from normal and best-effort completion after source outcomes persist", async () => {
+  it("retries durable finalization without submitting caller-authored terminal data", async () => {
     let completionAttempts = 0;
     const fake = fakePorts({
       sources: SOURCE_IDS.slice(0, 2).map((id) => source(id)),
@@ -329,8 +364,10 @@ describe("runLightweightScan", () => {
     );
 
     expect(fake.calls.scans).toHaveLength(2);
-    expect(fake.calls.completions.map(({ status }) => status)).toEqual(["complete", "failed"]);
+    expect(fake.calls.completions).toHaveLength(2);
     for (const completion of fake.calls.completions) {
+      expect(completion).not.toHaveProperty("status");
+      expect(completion).not.toHaveProperty("summary");
       expect(completion).not.toHaveProperty("expectedSources");
       expect(completion).not.toHaveProperty("completedSources");
     }
@@ -817,7 +854,7 @@ describe("runLightweightScan", () => {
       scrape: async (input) => result(input.id, { emptyResultConfirmed: true }),
     });
 
-    await runLightweightScan(scheduledInput(fake.ports));
+    const summary = await runLightweightScan(scheduledInput(fake.ports));
 
     expect(fake.calls.attempts).toEqual([SOURCE_IDS[0]]);
     expect(fake.calls.health[0]).toMatchObject({
@@ -825,7 +862,7 @@ describe("runLightweightScan", () => {
       lastJobCount: 0,
     });
     expect(fake.calls.health[0]?.lastSucceededAt).toBeInstanceOf(Date);
-    expect(fake.calls.completions[0]?.status).toBe("complete");
+    expect(summary).toMatchObject({ sourcesSucceeded: 1, sourcesFailed: 0 });
   });
 
   it("carries an exact lightweight lease fence through every durable source write", async () => {
@@ -968,7 +1005,7 @@ describe("runLightweightScan", () => {
     expect(fake.calls.health).toHaveLength(1);
     expect(fake.calls.releases).toEqual([SOURCE_IDS[0]]);
     expect(summary.sourcesFailed).toBe(1);
-    expect(fake.calls.completions[0]?.status).toBe("failed");
+    expect(fake.calls.completions[0]).not.toHaveProperty("status");
   });
 
   it("fails closed for an unregistered adapter and releases its lease", async () => {
@@ -1081,15 +1118,8 @@ describe("runLightweightScan", () => {
       newApplyNowJobIds: [JOB_IDS[0]],
       newGoalJobIds: [JOB_IDS[1]],
     });
-    expect(fake.calls.completions[0]).toMatchObject({
-      status: "partial",
-      summary: {
-        sourcesSucceeded: 2,
-        sourcesFailed: 1,
-        newApplyNowJobIds: [JOB_IDS[0]],
-        newGoalJobIds: [JOB_IDS[1]],
-      },
-    });
+    expect(fake.calls.completions[0]).not.toHaveProperty("status");
+    expect(fake.calls.completions[0]).not.toHaveProperty("summary");
     expect(fake.calls.completions[0]).not.toHaveProperty("expectedSources");
     expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
   });

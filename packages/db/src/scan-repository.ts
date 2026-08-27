@@ -49,6 +49,19 @@ export type CompleteScanRunInput = {
   summary: Record<string, unknown>;
 };
 
+export type LightweightScanRunSummary = {
+  sourcesSucceeded: number;
+  sourcesFailed: number;
+  newApplyNowJobIds: string[];
+  newGoalJobIds: string[];
+};
+
+export type FinalizeLightweightScanRunResult = {
+  finalized: boolean;
+  run: ScanRun;
+  summary: LightweightScanRunSummary;
+};
+
 export async function createScanRun(
   db: Database,
   input: CreateScanRunInput,
@@ -150,6 +163,75 @@ export async function completeBrowserScanRun(
       summary: { sourcesSucceeded, sourcesFailed },
     });
   });
+}
+
+export async function finalizeLightweightScanRun(
+  db: Database,
+  input: { scanRunId: string; finishedAt: Date },
+): Promise<FinalizeLightweightScanRunResult> {
+  return db.transaction((tx) => finalizeLightweightScanRunInTransaction(tx, input));
+}
+
+export async function finalizeLightweightScanRunInTransaction(
+  tx: JobTransaction,
+  input: { scanRunId: string; finishedAt: Date },
+): Promise<FinalizeLightweightScanRunResult> {
+  const [run] = await tx
+    .select()
+    .from(scanRuns)
+    .where(eq(scanRuns.id, input.scanRunId))
+    .limit(1)
+    .for("update");
+  if (!run) throw new Error(`scan run not found: ${input.scanRunId}`);
+  if (run.runtime !== "vercel") {
+    throw new Error(`scan run is not lightweight: ${input.scanRunId}`);
+  }
+
+  const outcomes = await countDurableSourceOutcomes(tx, run.id, run.expectedSources);
+  const events = await tx
+    .select({ jobId: jobEvents.jobId, matchCategory: jobEvents.matchCategory })
+    .from(jobEvents)
+    .where(and(eq(jobEvents.scanRunId, run.id), eq(jobEvents.eventType, "discovered")))
+    .orderBy(jobEvents.matchCategory, jobEvents.jobId);
+  const newApplyNowJobIds = [
+    ...new Set(
+      events.filter(({ matchCategory }) => matchCategory === "apply_now").map(({ jobId }) => jobId),
+    ),
+  ].sort();
+  const newGoalJobIds = [
+    ...new Set(
+      events.filter(({ matchCategory }) => matchCategory === "goal").map(({ jobId }) => jobId),
+    ),
+  ].sort();
+  const summary: LightweightScanRunSummary = {
+    sourcesSucceeded: outcomes.succeeded,
+    sourcesFailed: Math.max(0, run.expectedSources - outcomes.succeeded),
+    newApplyNowJobIds,
+    newGoalJobIds,
+  };
+  if (run.status !== "running") return { finalized: false, run, summary };
+
+  const status: Exclude<ScanStatus, "running"> =
+    run.expectedSources === 0 || outcomes.succeeded === run.expectedSources
+      ? "complete"
+      : outcomes.succeeded === 0
+        ? "failed"
+        : "partial";
+  const [completed] = await tx
+    .update(scanRuns)
+    .set({
+      status,
+      finishedAt: input.finishedAt,
+      completedSources: outcomes.completed,
+      summary,
+    })
+    .where(and(eq(scanRuns.id, run.id), eq(scanRuns.status, "running")))
+    .returning();
+  if (completed) return { finalized: true, run: completed, summary };
+
+  const [existing] = await tx.select().from(scanRuns).where(eq(scanRuns.id, run.id)).limit(1);
+  if (!existing) throw new Error(`scan run not found after finalization: ${run.id}`);
+  return { finalized: false, run: existing, summary };
 }
 
 export async function completeScanRunInTransaction(

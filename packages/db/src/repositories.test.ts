@@ -23,6 +23,7 @@ import {
   completeScanRun,
   completeScanRunInTransaction,
   createScanRun,
+  finalizeLightweightScanRun,
   finalizeStaleBrowserRun,
   finalizeStaleBrowserRunInTransaction,
   recordSourceScan,
@@ -550,6 +551,127 @@ describe("source leases", () => {
 });
 
 describe("scan repository", () => {
+  it("durably derives a sorted mixed lightweight terminal result and returns it idempotently", async () => {
+    const first = await createActiveSource("Lightweight durable first");
+    const second = await createActiveSource("Lightweight durable second");
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "lightweight:durable-mixed",
+      runtime: "vercel",
+      trigger: "manual",
+      startedAt: noon,
+      expectedSources: 3,
+    });
+    const successfulScan = await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: first.source.id,
+      adapterType: first.source.adapterType,
+      startedAt: noon,
+      finishedAt: new Date(noon.getTime() + 1_000),
+      durationMs: 1_000,
+      observedCount: 3,
+      complete: true,
+      status: "healthy",
+      diagnostics: [],
+    });
+    await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: second.source.id,
+      adapterType: second.source.adapterType,
+      startedAt: noon,
+      finishedAt: new Date(noon.getTime() + 1_000),
+      durationMs: 1_000,
+      observedCount: 0,
+      complete: false,
+      status: "warning",
+      diagnostics: [],
+    });
+    const applyNowIds = [
+      "10000000-0000-4000-8000-000000000001",
+      "10000000-0000-4000-8000-000000000002",
+    ];
+    const goalId = "10000000-0000-4000-8000-000000000003";
+    await testDb.insert(jobs).values(
+      [applyNowIds[1], goalId, applyNowIds[0]].map((id) => ({
+        id,
+        sourceId: first.source.id,
+        companyId: first.company.id,
+        sourceJobId: id,
+        canonicalUrl: `https://example.com/jobs/${id}`,
+        title: `Job ${id}`,
+        matchCategory: id === goalId ? ("goal" as const) : ("apply_now" as const),
+        contentHash: id,
+      })),
+    );
+    await testDb.insert(jobEvents).values(
+      [applyNowIds[1], goalId, applyNowIds[0]].map((jobId) => ({
+        scanRunId: run.id,
+        sourceScanId: successfulScan.id,
+        jobId,
+        eventType: "discovered" as const,
+        matchCategory: jobId === goalId ? ("goal" as const) : ("apply_now" as const),
+        createdAt: noon,
+      })),
+    );
+
+    const firstResult = await finalizeLightweightScanRun(testDb, {
+      scanRunId: run.id,
+      finishedAt: new Date(noon.getTime() + 2_000),
+    });
+    const duplicateResult = await finalizeLightweightScanRun(testDb, {
+      scanRunId: run.id,
+      finishedAt: new Date(noon.getTime() + 3_000),
+    });
+
+    expect(firstResult).toMatchObject({
+      finalized: true,
+      run: { status: "partial", expectedSources: 3, completedSources: 2 },
+      summary: {
+        sourcesSucceeded: 1,
+        sourcesFailed: 2,
+        newApplyNowJobIds: applyNowIds,
+        newGoalJobIds: [goalId],
+      },
+    });
+    expect(duplicateResult).toEqual({
+      finalized: false,
+      run: firstResult.run,
+      summary: firstResult.summary,
+    });
+    expect(await testDb.$count(notificationOutbox)).toBe(0);
+  });
+
+  it.each([
+    { expectedSources: 0, status: "complete", sourcesFailed: 0 },
+    { expectedSources: 2, status: "failed", sourcesFailed: 2 },
+  ] as const)(
+    "finalizes zero durable outcomes with expected=$expectedSources as $status",
+    async ({ expectedSources, status, sourcesFailed }) => {
+      const { run } = await createScanRun(testDb, {
+        idempotencyKey: `lightweight:durable-zero:${expectedSources}`,
+        runtime: "vercel",
+        trigger: "manual",
+        startedAt: noon,
+        expectedSources,
+      });
+
+      const result = await finalizeLightweightScanRun(testDb, {
+        scanRunId: run.id,
+        finishedAt: new Date(noon.getTime() + 1_000),
+      });
+
+      expect(result).toMatchObject({
+        finalized: true,
+        run: { status, expectedSources, completedSources: 0 },
+        summary: {
+          sourcesSucceeded: 0,
+          sourcesFailed,
+          newApplyNowJobIds: [],
+          newGoalJobIds: [],
+        },
+      });
+    },
+  );
+
   it("creates one scan run for an idempotency key and derives zero terminal counts", async () => {
     const input = {
       idempotencyKey: "vercel:2026-08-26:12:00",
