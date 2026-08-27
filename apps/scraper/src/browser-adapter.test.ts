@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { createSocket } from "node:dgram";
 import { createServer, type Server } from "node:https";
-import type { AddressInfo } from "node:net";
+import { createServer as createTcpServer, type AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import type { SafeFetch } from "@job-monitor/adapters";
 import { ScrapeResultSchema, type SourceAssignment } from "@job-monitor/core";
@@ -120,6 +120,30 @@ function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
     resolvePromise = resolve;
   });
   return { promise, resolve: resolvePromise };
+}
+
+async function tcpConnectionProbe(): Promise<{
+  port: number;
+  connections: number[];
+  close(): Promise<void>;
+}> {
+  const connections: number[] = [];
+  const server = createTcpServer((socket) => {
+    connections.push(connections.length + 1);
+    socket.destroy();
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  return {
+    port: (server.address() as AddressInfo).port,
+    connections,
+    close: async () =>
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      ),
+  };
 }
 
 beforeAll(async () => {
@@ -384,6 +408,41 @@ describe("rendered Playwright extraction", () => {
     expect(result.complete).toBe(true);
     expect(requests.some((value) => value.includes("webtransport-api-exposed"))).toBe(false);
   });
+
+  it("prevents fetchLater activation now and at page close from opening direct sockets", async () => {
+    const immediate = await tcpConnectionProbe();
+    const onClose = await tcpConnectionProbe();
+    const routedUrls: string[] = [];
+    testTransport.createSafeFetch.mockImplementationOnce(() => {
+      const transport = createLoopbackFixtureSafeFetch(testResolve);
+      return async (url, init) => {
+        routedUrls.push(url);
+        return await transport(url, init);
+      };
+    });
+
+    try {
+      const result = await scrapeBrowserSource(
+        browser,
+        assignment(
+          `/jobs?mode=deferred-egress&immediatePort=${immediate.port}&closePort=${onClose.port}`,
+        ),
+      );
+      await new Promise<void>((resolve) => setTimeout(resolve, 100));
+
+      expect(result.complete).toBe(true);
+      const routedPorts = routedUrls.map((url) => Number(new URL(url).port));
+      expect(routedPorts).not.toContain(immediate.port);
+      expect(routedPorts).not.toContain(onClose.port);
+      expect({
+        immediate: immediate.connections,
+        pageClose: onClose.connections,
+      }).toEqual({ immediate: [], pageClose: [] });
+    } finally {
+      await immediate.close();
+      await onClose.close();
+    }
+  });
 });
 
 describe("production browser policy construction", () => {
@@ -482,6 +541,95 @@ describe("production browser policy construction", () => {
         url: "https://8.8.8.8/jobs",
       }),
     ).rejects.toThrow("browser has been closed");
+  });
+
+  it("aborts an active pinned request before successful adapter cleanup completes", async () => {
+    const requestStarted = deferred<void>();
+    const releaseRequest = deferred<Response>();
+    const routeSettled = deferred<void>();
+    let requestSignal: AbortSignal | null | undefined;
+    let activeRequests = 0;
+    testTransport.createSafeFetch.mockImplementationOnce(() => async (_url, init) => {
+      requestSignal = init?.signal;
+      activeRequests += 1;
+      requestStarted.resolve();
+      try {
+        return await new Promise<Response>((resolve, reject) => {
+          const abort = () => reject(requestSignal?.reason);
+          requestSignal?.addEventListener("abort", abort, { once: true });
+          void releaseRequest.promise.then((response) => {
+            requestSignal?.removeEventListener("abort", abort);
+            resolve(response);
+          }, reject);
+        });
+      } finally {
+        activeRequests -= 1;
+      }
+    });
+    let routeHandler: ((route: unknown) => Promise<void>) | undefined;
+    let closeCount = 0;
+    const backgroundRoute = {
+      request: () => ({
+        url: () => "https://8.8.8.8/background",
+        method: () => "GET",
+        postData: () => null,
+        allHeaders: async () => ({ accept: "text/html" }),
+        resourceType: () => "document",
+      }),
+      fulfill: async () => undefined,
+      abort: async () => undefined,
+    };
+    const fakePage = {
+      on: () => fakePage,
+      goto: async () => {
+        if (routeHandler === undefined) throw new Error("route handler missing");
+        void routeHandler(backgroundRoute).then(() => routeSettled.resolve());
+        await requestStarted.promise;
+        return { status: () => 200 };
+      },
+      locator: () => ({
+        first: () => ({ waitFor: async () => undefined }),
+      }),
+      url: () => "https://8.8.8.8/jobs",
+      content: async () =>
+        '<article class="job-card"><h2 class="job-title">Cleanup Engineer</h2><a class="job-link" href="/job/cleanup"></a><span class="location">Remote</span><div class="job-description">Cleanup safely.</div></article>',
+    };
+    const fakeContext = {
+      route: async (_pattern: string, handler: (route: unknown) => Promise<void>) => {
+        routeHandler = handler;
+      },
+      routeWebSocket: async () => undefined,
+      addInitScript: async () => undefined,
+      newPage: async () => fakePage,
+      on: () => fakeContext,
+      close: async () => {
+        closeCount += 1;
+      },
+    };
+    const fakeBrowser = {
+      newContext: async () => fakeContext,
+    } as unknown as Browser;
+
+    const result = await scrapeBrowserSource(fakeBrowser, {
+      ...assignment("/jobs"),
+      url: "https://8.8.8.8/jobs",
+    });
+    const routeState = await Promise.race([
+      routeSettled.promise.then(() => "settled" as const),
+      new Promise<"pending">((resolve) => setImmediate(() => resolve("pending"))),
+    ]);
+    const signalAbortedAtCompletion = requestSignal?.aborted;
+    const activeAtCompletion = activeRequests;
+    if (routeState === "pending") {
+      releaseRequest.resolve(new Response("", { status: 200 }));
+      await routeSettled.promise;
+    }
+
+    expect(result.complete).toBe(true);
+    expect(signalAbortedAtCompletion).toBe(true);
+    expect(routeState).toBe("settled");
+    expect(activeAtCompletion).toBe(0);
+    expect(closeCount).toBe(1);
   });
 
   it("closes an active production context as soon as the worker signal aborts", async () => {

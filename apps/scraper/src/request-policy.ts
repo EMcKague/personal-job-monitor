@@ -92,7 +92,7 @@ async function fulfillBuffered(
 export type ProductionBrowserRequestPolicy = {
   readonly violated: boolean;
   validateNavigation(input: string): Promise<void>;
-  install(context: BrowserContext): Promise<void>;
+  install(context: BrowserContext, signal: AbortSignal): Promise<void>;
 };
 
 class PublicHttpsBrowserRequestPolicy implements ProductionBrowserRequestPolicy {
@@ -121,7 +121,7 @@ class PublicHttpsBrowserRequestPolicy implements ProductionBrowserRequestPolicy 
     await route.abort("blockedbyclient");
   }
 
-  async #handle(route: Route): Promise<void> {
+  async #handle(route: Route, signal: AbortSignal): Promise<void> {
     const request = route.request();
     if (isAllowedDataImage(request)) {
       await route.continue();
@@ -144,6 +144,7 @@ class PublicHttpsBrowserRequestPolicy implements ProductionBrowserRequestPolicy 
     try {
       const response = await this.#fetch(url.toString(), {
         headers: Object.fromEntries(headers.entries()),
+        signal,
       });
       await fulfillBuffered(route, url.toString(), response);
     } catch (error) {
@@ -152,8 +153,8 @@ class PublicHttpsBrowserRequestPolicy implements ProductionBrowserRequestPolicy 
     }
   }
 
-  async install(context: BrowserContext): Promise<void> {
-    await context.route("**/*", async (route) => this.#handle(route));
+  async install(context: BrowserContext, signal: AbortSignal): Promise<void> {
+    await context.route("**/*", async (route) => this.#handle(route, signal));
     await context.routeWebSocket("**/*", async (webSocket) => {
       await webSocket.close({ code: 1008, reason: "WebSockets are disabled" });
     });

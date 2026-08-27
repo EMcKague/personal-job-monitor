@@ -22,6 +22,14 @@ import { createProductionRequestPolicy } from "./request-policy";
 
 type RegisteredRoute = (route: Route) => Promise<void>;
 
+function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
+  let resolvePromise!: (value: T) => void;
+  const promise = new Promise<T>((resolve) => {
+    resolvePromise = resolve;
+  });
+  return { promise, resolve: resolvePromise };
+}
+
 function request(input: {
   url?: string;
   method?: string;
@@ -70,7 +78,8 @@ describe("production browser request policy", () => {
       new Response(body, { headers: { "content-type": "text/html" } }),
     );
     const policy = createProductionRequestPolicy();
-    await policy.install(test.context);
+    const signal = new AbortController().signal;
+    await policy.install(test.context, signal);
     let fulfilled = "";
     const route = {
       request: () => request({}),
@@ -88,6 +97,7 @@ describe("production browser request policy", () => {
     expect(safeFetchBoundary.create).toHaveBeenCalledOnce();
     expect(test.socketFetch).toHaveBeenCalledWith("https://8.8.8.8/openings", {
       headers: { accept: "text/html" },
+      signal,
     });
     expect(fulfilled).toBe(body);
   });
@@ -99,7 +109,7 @@ describe("production browser request policy", () => {
   ])("denies a %s browser request with credential headers %j", async (method, headers) => {
     const test = harness();
     const policy = createProductionRequestPolicy();
-    await policy.install(test.context);
+    await policy.install(test.context, new AbortController().signal);
     const abort = vi.fn(async () => undefined);
     const route = {
       request: () => request({ method, headers }),
@@ -143,7 +153,7 @@ describe("production browser request policy", () => {
     });
     const policy = createProductionRequestPolicy();
     const test = harness();
-    await policy.install(test.context);
+    await policy.install(test.context, new AbortController().signal);
     const abort = vi.fn(async () => undefined);
     const fulfill = vi.fn(async () => undefined);
     const route = {
@@ -162,5 +172,82 @@ describe("production browser request policy", () => {
     expect(safeFetchBoundary.lookup).toHaveBeenCalledTimes(2);
     expect(fulfill).not.toHaveBeenCalled();
     expect(abort).toHaveBeenCalledWith("blockedbyclient");
+  });
+
+  it("cancels a hanging pinned redirect response when the source aborts", async () => {
+    safeFetchBoundary.lookup.mockResolvedValue([{ address: "8.8.8.8", family: 4 }]);
+    const bodyStarted = deferred<void>();
+    const outboundUrls: string[] = [];
+    const requestSignals: AbortSignal[] = [];
+    let activeDispatchers = 0;
+    let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let bodyState: "not-started" | "active" | "cancelled" | "released" = "not-started";
+    safeFetchBoundary.create.mockImplementation(({ resolve }) =>
+      createSafeFetchForTesting({
+        resolve,
+        createDispatcher: () => {
+          activeDispatchers += 1;
+          return {
+            close: async () => {
+              activeDispatchers -= 1;
+            },
+            destroy: async () => undefined,
+          } as unknown as ReturnType<SafeFetchTestDependencies["createDispatcher"]>;
+        },
+        request: async (url, init) => {
+          outboundUrls.push(url);
+          requestSignals.push(init.signal!);
+          if (outboundUrls.length === 1) {
+            return new Response(null, { status: 302, headers: { location: "/later" } });
+          }
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                bodyController = controller;
+                bodyState = "active";
+                bodyStarted.resolve();
+              },
+              cancel() {
+                bodyState = "cancelled";
+              },
+            }),
+            { status: 200 },
+          );
+        },
+      }),
+    );
+    const source = new AbortController();
+    const policy = createProductionRequestPolicy();
+    const test = harness();
+    await policy.install(test.context, source.signal);
+    const abort = vi.fn(async () => undefined);
+    const route = {
+      request: () => request({ url: "https://jobs.example.test/start" }),
+      fulfill: async () => undefined,
+      abort,
+    } as unknown as Route;
+    const pending = test.registered()(route);
+    await bodyStarted.promise;
+
+    source.abort(new DOMException("source deadline", "AbortError"));
+    const settledBeforeRelease = await Promise.race([
+      pending.then(() => "settled" as const),
+      new Promise<"pending">((resolve) => setImmediate(() => resolve("pending"))),
+    ]);
+    if (settledBeforeRelease === "pending") {
+      bodyState = "released";
+      bodyController?.close();
+      await pending;
+    }
+
+    expect(settledBeforeRelease).toBe("settled");
+    expect(bodyState).toBe("cancelled");
+    expect(outboundUrls).toEqual([
+      "https://jobs.example.test/start",
+      "https://jobs.example.test/later",
+    ]);
+    expect(requestSignals.at(-1)?.aborted).toBe(true);
+    expect(activeDispatchers).toBe(0);
+    expect(abort).toHaveBeenCalledWith("failed");
   });
 });

@@ -78,6 +78,35 @@
             }, 500);
             return;
           }
+          if (mode === "deferred-egress") {
+            if (page === 1) {
+              const immediatePort = Number(parameters.get("immediatePort") ?? "9");
+              const closePort = Number(parameters.get("closePort") ?? "9");
+              if (typeof fetchLater === "function") {
+                try {
+                  fetchLater(`https://127.0.0.1:${immediatePort}/probe`, {
+                    activateAfter: 0,
+                  });
+                } catch {}
+                try {
+                  fetchLater(`https://127.0.0.1:${closePort}/probe`, {
+                    activateAfter: 60_000,
+                  });
+                } catch {}
+              }
+            }
+            setTimeout(() => {
+              app.insertAdjacentHTML(
+                "beforeend",
+                `<article class="job-card"><h2 class="job-title">Deferred-egress-safe Engineer ${page}</h2><a class="job-link" href="/job/deferred-egress-${page}"></a><span class="location">Remote</span><div class="job-description">Safe rendered content.</div></article>${
+                  page === 1
+                    ? `<a class="next-page" href="${location.pathname}${location.search}&page=2">Next</a>`
+                    : ""
+                }`,
+              );
+            }, 100);
+            return;
+          }
 
           window.open("/popup", "_blank");
           navigator.serviceWorker?.register("/sw.js").catch(() => undefined);

@@ -174,6 +174,8 @@ function installBrowserEgressGuards(): void {
   const scope = globalThis as typeof globalThis & Record<string, unknown>;
   for (const name of [
     "EventSource",
+    "fetchLater",
+    "FetchLaterResult",
     "RTCPeerConnection",
     "SharedWorker",
     "TCPSocket",
@@ -447,7 +449,7 @@ async function runAdapter(
     } catch (error) {
       throw new BrowserInfrastructureFailure(error);
     }
-    await options.policy.install(context);
+    await options.policy.install(context, budgetController.signal);
     await context.addInitScript(installBrowserEgressGuards);
     const page = await context.newPage();
     configurePage(page);
@@ -602,6 +604,7 @@ async function runAdapter(
     return failedResult(assignment, startedAt, unexpectedFailure(error));
   } finally {
     clearTimeout(timer);
+    budgetController.abort();
     options.externalSignal?.removeEventListener("abort", onExternalAbort);
     await context?.close().catch(() => undefined);
   }
