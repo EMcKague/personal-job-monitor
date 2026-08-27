@@ -33,6 +33,7 @@ import {
   markOutboxDelivered,
   markOutboxFailed,
   materializeOutboxMessage,
+  renewOutboxClaimForSend,
 } from "./notification-repository";
 import { applyMigrations, testDb, truncateAll } from "../../../scripts/test-database";
 import { createDatabase } from "./client";
@@ -1118,6 +1119,73 @@ describe("notification outbox", () => {
     expect(await testDb.select().from(notificationOutbox)).toMatchObject([
       { status: "sending", claimToken: secondClaim.claimToken, materializedMessage: firstMessage },
     ]);
+  });
+
+  it("renews an active send claim before a competing worker can reclaim it", async () => {
+    await enqueueOutbox(testDb, {
+      type: "digest",
+      idempotencyKey: "renewal-first",
+      payload: {},
+      now: noon,
+    });
+    const [claim] = await claimOutbox(testDb, noon, 1);
+    if (!claim?.claimToken) throw new Error("expected active outbox claim");
+    const peer = createPeerDatabase();
+    try {
+      const renewedAt = new Date(noon.getTime() + 120_000);
+      const renewed = await renewOutboxClaimForSend(testDb, {
+        id: claim.id,
+        claimToken: claim.claimToken,
+        now: renewedAt,
+      });
+
+      expect(renewed).toMatchObject({
+        status: "sending",
+        claimToken: claim.claimToken,
+        lockedUntil: new Date(renewedAt.getTime() + 300_000),
+      });
+      await expect(claimOutbox(peer, new Date(noon.getTime() + 300_001), 1)).resolves.toEqual([]);
+      await expect(
+        claimOutbox(peer, new Date(renewedAt.getTime() + 300_001), 1),
+      ).resolves.toMatchObject([{ id: claim.id, status: "sending" }]);
+    } finally {
+      await peer.close();
+    }
+  });
+
+  it("rejects renewal when a competing worker reclaims the row first", async () => {
+    await enqueueOutbox(testDb, {
+      type: "digest",
+      idempotencyKey: "reclaim-first",
+      payload: {},
+      now: noon,
+    });
+    const [firstClaim] = await claimOutbox(testDb, noon, 1);
+    if (!firstClaim?.claimToken) throw new Error("expected first outbox claim");
+    const peer = createPeerDatabase();
+    try {
+      const reclaimedAt = new Date(noon.getTime() + 300_001);
+      const [secondClaim] = await claimOutbox(peer, reclaimedAt, 1);
+      if (!secondClaim?.claimToken) throw new Error("expected reclaimed outbox claim");
+
+      await expect(
+        renewOutboxClaimForSend(testDb, {
+          id: firstClaim.id,
+          claimToken: firstClaim.claimToken,
+          now: new Date(reclaimedAt.getTime() + 1),
+        }),
+      ).rejects.toThrow(firstClaim.id);
+      expect(await testDb.select().from(notificationOutbox)).toMatchObject([
+        {
+          status: "sending",
+          claimToken: secondClaim.claimToken,
+          lockedUntil: secondClaim.lockedUntil,
+          attempts: 0,
+        },
+      ]);
+    } finally {
+      await peer.close();
+    }
   });
 
   it("marks delivery and failure outcomes and throws for unknown outbox IDs", async () => {

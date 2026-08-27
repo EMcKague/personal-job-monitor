@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Database } from "./client";
 import type { JobTransaction } from "./job-repository";
 import {
@@ -38,6 +38,19 @@ export type MaterializeOutboxMessageInput = {
   message: unknown;
   materializedAt: Date;
 };
+
+export type RenewOutboxClaimForSendInput = {
+  id: string;
+  claimToken: string;
+  now: Date;
+};
+
+export class OutboxClaimLostError extends Error {
+  constructor(id: string) {
+    super(`outbox claim is not active: ${id}`);
+    this.name = "OutboxClaimLostError";
+  }
+}
 
 export type ImmediateOutboxDetails = {
   idempotencyKey: string;
@@ -174,12 +187,35 @@ export async function materializeOutboxMessage(
         ),
       )
       .limit(1);
-    if (!existing) throw new Error(`outbox claim is not active: ${input.id}`);
+    if (!existing) throw new OutboxClaimLostError(input.id);
     if (existing.materializedMessage === null) {
       throw new Error(`outbox message could not be materialized: ${input.id}`);
     }
     return existing;
   });
+}
+
+export async function renewOutboxClaimForSend(
+  db: Database,
+  input: RenewOutboxClaimForSendInput,
+): Promise<OutboxRecord> {
+  const [renewed] = await db
+    .update(notificationOutbox)
+    .set({
+      lockedUntil: new Date(input.now.getTime() + 300_000),
+      updatedAt: input.now,
+    })
+    .where(
+      and(
+        eq(notificationOutbox.id, input.id),
+        eq(notificationOutbox.status, "sending"),
+        eq(notificationOutbox.claimToken, input.claimToken),
+        gt(notificationOutbox.lockedUntil, input.now),
+      ),
+    )
+    .returning();
+  if (!renewed) throw new OutboxClaimLostError(input.id);
+  return renewed;
 }
 
 export async function markOutboxDelivered(

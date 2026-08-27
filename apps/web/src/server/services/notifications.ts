@@ -12,8 +12,10 @@ import {
   enqueueOutbox,
   immediateOutboxDetails,
   materializeOutboxMessage,
+  OutboxClaimLostError,
   recordOutboxDelivered,
   recordOutboxFailed,
+  renewOutboxClaimForSend,
   type Database,
   type OutboxRecord,
 } from "@job-monitor/db";
@@ -132,25 +134,24 @@ function validatedMaterializedMessage(row: OutboxRecord): EmailMessage {
   return message;
 }
 
-async function durableMessageForOutbox(
+async function materializedRowForOutbox(
   db: Database,
   row: OutboxRecord,
   now: Date,
-): Promise<EmailMessage> {
-  if (row.materializedMessage !== null) return validatedMaterializedMessage(row);
+): Promise<OutboxRecord> {
+  if (row.materializedMessage !== null) return row;
   if (!row.claimToken) throw new Error(`claimed outbox has no claim token: ${row.id}`);
 
   const candidate = parseEmailMessage(await messageForOutbox(db, row, deliveryConfig()));
   if (candidate.idempotencyKey !== row.idempotencyKey) {
     throw new Error("invalid email message snapshot: idempotencyKey does not match outbox");
   }
-  const materialized = await materializeOutboxMessage(db, {
+  return materializeOutboxMessage(db, {
     id: row.id,
     claimToken: row.claimToken,
     message: candidate,
     materializedAt: now,
   });
-  return validatedMaterializedMessage(materialized);
 }
 
 function snapshotRecipient(row: OutboxRecord): string {
@@ -205,6 +206,7 @@ export async function processNotificationOutbox(
   db: Database,
   sender: EmailSender,
   now: Date,
+  clock: () => Date = () => new Date(),
 ): Promise<OutboxProcessSummary> {
   const claimed = await claimOutbox(db, now, 10);
   const summary = { claimed: claimed.length, delivered: 0, failed: 0 };
@@ -215,10 +217,17 @@ export async function processNotificationOutbox(
     let recipient = snapshotRecipient(row);
     let result: { messageId: string };
     try {
-      const message = await durableMessageForOutbox(db, row, now);
+      await materializedRowForOutbox(db, row, now);
+      const renewed = await renewOutboxClaimForSend(db, {
+        id: row.id,
+        claimToken: row.claimToken,
+        now: clock(),
+      });
+      const message = validatedMaterializedMessage(renewed);
       recipient = message.to;
       result = await sender.send(message);
     } catch (error) {
+      if (error instanceof OutboxClaimLostError) continue;
       const attempt = row.attempts + 1;
       const retryable = !(error instanceof EmailDeliveryError) || error.retryable;
       const terminal = !retryable || attempt >= 5;
