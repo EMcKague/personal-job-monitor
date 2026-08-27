@@ -576,16 +576,17 @@ export async function runLightweightScan(input: RunLightweightScanInput): Promis
     startedAt: input.now,
   });
   if (!created.created) {
-    let terminalSummary: LightweightScanRunSummary | null = null;
     if (
       created.status !== "running" ||
       safeNow(input.ports, input.now).getTime() >= created.startedAt.getTime() + limits.deadlineMs
     ) {
-      terminalSummary = await bestEffortFinalizeRun(input.ports, created.scanRunId, input.now);
+      const terminalSummary = await input.ports.completeRun({
+        scanRunId: created.scanRunId,
+        finishedAt: safeNow(input.ports, input.now),
+      });
+      return { scanRunId: created.scanRunId, skipped: true, ...terminalSummary };
     }
-    return terminalSummary
-      ? { scanRunId: created.scanRunId, skipped: true, ...terminalSummary }
-      : emptySummary(created.scanRunId, true);
+    return emptySummary(created.scanRunId, true);
   }
 
   try {

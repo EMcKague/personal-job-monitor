@@ -272,11 +272,24 @@ describe("runLightweightScan", () => {
         status: "running",
         startedAt: new Date("2026-08-26T12:00:00.000Z"),
       }),
+      completeRun: async () => ({
+        sourcesSucceeded: 1,
+        sourcesFailed: 2,
+        newApplyNowJobIds: [JOB_IDS[0]],
+        newGoalJobIds: [JOB_IDS[1]],
+      }),
     });
 
     const summary = await runLightweightScan(scheduledInput(fake.ports));
 
-    expect(summary).toMatchObject({ skipped: true, sourcesSucceeded: 0, sourcesFailed: 0 });
+    expect(summary).toEqual({
+      scanRunId: "20000000-0000-4000-8000-000000000001",
+      skipped: true,
+      sourcesSucceeded: 1,
+      sourcesFailed: 2,
+      newApplyNowJobIds: [JOB_IDS[0]],
+      newGoalJobIds: [JOB_IDS[1]],
+    });
     expect(fake.calls.completions[0]).toMatchObject({
       scanRunId: "20000000-0000-4000-8000-000000000001",
     });
@@ -284,6 +297,72 @@ describe("runLightweightScan", () => {
     expect(fake.calls.completions[0]).not.toHaveProperty("summary");
     expect(fake.calls.completions[0]).not.toHaveProperty("expectedSources");
     expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
+  });
+
+  it("replays the authoritative durable summary for a terminal duplicate run", async () => {
+    const fake = fakePorts({
+      createRun: async () => ({
+        created: false,
+        scanRunId: "20000000-0000-4000-8000-000000000001",
+        status: "partial",
+        startedAt: new Date("2026-08-26T12:10:00.000Z"),
+      }),
+      completeRun: async () => ({
+        sourcesSucceeded: 2,
+        sourcesFailed: 1,
+        newApplyNowJobIds: [JOB_IDS[0]],
+        newGoalJobIds: [JOB_IDS[1]],
+      }),
+    });
+
+    await expect(runLightweightScan(scheduledInput(fake.ports))).resolves.toEqual({
+      scanRunId: "20000000-0000-4000-8000-000000000001",
+      skipped: true,
+      sourcesSucceeded: 2,
+      sourcesFailed: 1,
+      newApplyNowJobIds: [JOB_IDS[0]],
+      newGoalJobIds: [JOB_IDS[1]],
+    });
+    expect(fake.calls.completions).toHaveLength(1);
+    expect(fake.calls.leases).toHaveLength(0);
+  });
+
+  it("propagates durable finalization failure for a terminal duplicate run", async () => {
+    const finalizationError = new Error("terminal replay persistence failed");
+    const fake = fakePorts({
+      createRun: async () => ({
+        created: false,
+        scanRunId: "20000000-0000-4000-8000-000000000001",
+        status: "complete",
+        startedAt: new Date("2026-08-26T12:10:00.000Z"),
+      }),
+      completeRun: async () => {
+        throw finalizationError;
+      },
+    });
+
+    await expect(runLightweightScan(scheduledInput(fake.ports))).rejects.toBe(finalizationError);
+    expect(fake.calls.completions).toHaveLength(1);
+    expect(fake.calls.leases).toHaveLength(0);
+  });
+
+  it("propagates durable finalization failure for a stale running duplicate", async () => {
+    const finalizationError = new Error("stale replay persistence failed");
+    const fake = fakePorts({
+      createRun: async () => ({
+        created: false,
+        scanRunId: "20000000-0000-4000-8000-000000000001",
+        status: "running",
+        startedAt: new Date("2026-08-26T12:00:00.000Z"),
+      }),
+      completeRun: async () => {
+        throw finalizationError;
+      },
+    });
+
+    await expect(runLightweightScan(scheduledInput(fake.ports))).rejects.toBe(finalizationError);
+    expect(fake.calls.completions).toHaveLength(1);
+    expect(fake.calls.leases).toHaveLength(0);
   });
 
   it("terminally fails the created run and propagates a leasing error", async () => {
