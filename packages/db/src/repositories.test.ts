@@ -75,6 +75,13 @@ async function waitForBlockedScanQuery(observer: ReturnType<typeof createDatabas
   throw new Error("timed out waiting for scan row lock contention");
 }
 
+function withForgedTerminalCounts(
+  input: Parameters<typeof completeScanRun>[1],
+  counts: { expectedSources: number; completedSources: number },
+) {
+  return { ...input, ...counts };
+}
+
 describe("company and source repository", () => {
   it("archives a source without deleting its company or source history", async () => {
     const { company, source } = await createActiveSource("Podium");
@@ -475,13 +482,18 @@ describe("source leases", () => {
     const [leasedRun] = await testDb.select().from(scanRuns).where(eq(scanRuns.id, run.id));
     expect(leasedRun?.expectedSources).toBe(1);
 
-    await completeScanRun(testDb, {
-      id: run.id,
+    await completeScanRun(
+      testDb,
+      withForgedTerminalCounts(
+        { id: run.id, status: "failed", finishedAt: noon, summary: {} },
+        { expectedSources: 0, completedSources: 0 },
+      ),
+    );
+    const [terminalRun] = await testDb.select().from(scanRuns).where(eq(scanRuns.id, run.id));
+    expect(terminalRun).toMatchObject({
       status: "failed",
-      finishedAt: noon,
       expectedSources: 1,
       completedSources: 0,
-      summary: {},
     });
     await expect(
       leaseSources(testDb, {
@@ -536,7 +548,7 @@ describe("source leases", () => {
 });
 
 describe("scan repository", () => {
-  it("creates one scan run for an idempotency key and completes it", async () => {
+  it("creates one scan run for an idempotency key and derives zero terminal counts", async () => {
     const input = {
       idempotencyKey: "vercel:2026-08-26:12:00",
       runtime: "vercel" as const,
@@ -548,44 +560,112 @@ describe("scan repository", () => {
     };
     const first = await createScanRun(testDb, input);
     const second = await createScanRun(testDb, input);
-    const completed = await completeScanRun(testDb, {
-      id: first.run.id,
-      status: "complete",
-      finishedAt: new Date(noon.getTime() + 1_000),
-      expectedSources: 1,
-      completedSources: 1,
-      summary: { discovered: 2 },
-    });
+    const completed = await completeScanRun(
+      testDb,
+      withForgedTerminalCounts(
+        {
+          id: first.run.id,
+          status: "complete",
+          finishedAt: new Date(noon.getTime() + 1_000),
+          summary: { discovered: 2 },
+        },
+        { expectedSources: 99, completedSources: 99 },
+      ),
+    );
 
     expect(first.created).toBe(true);
     expect(second).toEqual({ created: false, run: first.run });
     expect(completed.finalized).toBe(true);
     expect(completed.run.status).toBe("complete");
-    expect(completed.run.expectedSources).toBe(1);
-    expect(completed.run.completedSources).toBe(1);
+    expect(completed.run.expectedSources).toBe(0);
+    expect(completed.run.completedSources).toBe(0);
   });
 
-  it("rejects terminal history whose completed source count exceeds expected sources", async () => {
+  it.each([1, 2])(
+    "derives %i completed source scan(s) without trusting caller counts",
+    async (sourceCount) => {
+      const created = [];
+      for (let index = 0; index < sourceCount; index += 1) {
+        created.push(await createActiveSource(`Durable Outcome ${sourceCount}-${index}`));
+      }
+      const { run } = await createScanRun(testDb, {
+        idempotencyKey: `durable-outcomes-${sourceCount}`,
+        runtime: "vercel",
+        trigger: "manual",
+        startedAt: noon,
+        expectedSources: 0,
+      });
+      await leaseSources(testDb, {
+        runtime: "vercel",
+        scanRunId: run.id,
+        limit: sourceCount,
+        now: noon,
+        leaseMs: 300_000,
+      });
+      for (const { source } of created) {
+        await recordSourceScan(testDb, {
+          scanRunId: run.id,
+          sourceId: source.id,
+          adapterType: source.adapterType,
+          startedAt: noon,
+          finishedAt: new Date(noon.getTime() + 1_000),
+          durationMs: 1_000,
+          observedCount: 0,
+          complete: true,
+          status: "healthy",
+          diagnostics: [],
+        });
+      }
+
+      const completed = await completeScanRun(
+        testDb,
+        withForgedTerminalCounts(
+          { id: run.id, status: "complete", finishedAt: noon, summary: {} },
+          { expectedSources: 0, completedSources: 0 },
+        ),
+      );
+
+      expect(completed.run).toMatchObject({
+        expectedSources: sourceCount,
+        completedSources: sourceCount,
+      });
+    },
+  );
+
+  it("bounds durable completed scans by the persisted expected count", async () => {
+    const first = await createActiveSource("Bounded Scan First");
+    const second = await createActiveSource("Bounded Scan Second");
     const { run } = await createScanRun(testDb, {
-      idempotencyKey: "invalid-source-counts",
+      idempotencyKey: "bounded-durable-counts",
       runtime: "vercel",
       trigger: "manual",
       startedAt: noon,
-      expectedSources: 0,
+      expectedSources: 1,
     });
+    for (const { source } of [first, second]) {
+      await recordSourceScan(testDb, {
+        scanRunId: run.id,
+        sourceId: source.id,
+        adapterType: source.adapterType,
+        startedAt: noon,
+        finishedAt: new Date(noon.getTime() + 1_000),
+        durationMs: 1_000,
+        observedCount: 0,
+        complete: true,
+        status: "healthy",
+        diagnostics: [],
+      });
+    }
 
-    await expect(
-      completeScanRun(testDb, {
-        id: run.id,
-        status: "complete",
-        finishedAt: noon,
-        expectedSources: 0,
-        completedSources: 1,
-        summary: {},
-      }),
-    ).rejects.toThrow("completedSources");
-    const [stored] = await testDb.select().from(scanRuns).where(eq(scanRuns.id, run.id));
-    expect(stored?.status).toBe("running");
+    const completed = await completeScanRun(
+      testDb,
+      withForgedTerminalCounts(
+        { id: run.id, status: "failed", finishedAt: noon, summary: {} },
+        { expectedSources: 99, completedSources: 99 },
+      ),
+    );
+
+    expect(completed.run).toMatchObject({ expectedSources: 1, completedSources: 1 });
   });
 
   it("records one source scan per run and throws completing an unknown run", async () => {
@@ -619,8 +699,6 @@ describe("scan repository", () => {
         id: randomUUID(),
         status: "failed",
         finishedAt: noon,
-        expectedSources: 0,
-        completedSources: 0,
         summary: {},
       }),
     ).rejects.toThrow();
@@ -696,7 +774,12 @@ describe("scan repository", () => {
         }),
       ]);
       const [storedRun] = await testDb.select().from(scanRuns).where(eq(scanRuns.id, run.id));
-      expect(storedRun).toMatchObject({ status: "partial", finishedAt: noon });
+      expect(storedRun).toMatchObject({
+        status: "partial",
+        finishedAt: noon,
+        expectedSources: 1,
+        completedSources: 1,
+      });
     } finally {
       await peer.close();
     }
@@ -764,8 +847,6 @@ describe("scan repository", () => {
           id: run.id,
           status: "complete",
           finishedAt: noon,
-          expectedSources: 0,
-          completedSources: 0,
           summary: { winner: "normal" },
         });
         staleResult = finalizeStaleBrowserRun(finalizer, { scanRunId: run.id, now: noon });
@@ -804,8 +885,6 @@ describe("scan repository", () => {
           id: run.id,
           status: "complete",
           finishedAt: new Date(noon.getTime() + 1),
-          expectedSources: 0,
-          completedSources: 0,
           summary: { winner: "normal" },
         });
         await waitForBlockedScanQuery(observer);

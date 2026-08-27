@@ -249,7 +249,9 @@ describe("runLightweightScan", () => {
     const summary = await runLightweightScan(scheduledInput(fake.ports));
 
     expect(summary.skipped).toBe(true);
-    expect(fake.calls.completions[0]).toMatchObject({ status: "failed", completedSources: 0 });
+    expect(fake.calls.completions[0]).toMatchObject({ status: "failed" });
+    expect(fake.calls.completions[0]).not.toHaveProperty("expectedSources");
+    expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
   });
 
   it("terminally fails the created run and propagates a leasing error", async () => {
@@ -262,7 +264,9 @@ describe("runLightweightScan", () => {
     await expect(runLightweightScan(scheduledInput(fake.ports))).rejects.toThrow(
       "lease query failed",
     );
-    expect(fake.calls.completions[0]).toMatchObject({ status: "failed", completedSources: 0 });
+    expect(fake.calls.completions[0]).toMatchObject({ status: "failed" });
+    expect(fake.calls.completions[0]).not.toHaveProperty("expectedSources");
+    expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
   });
 
   it("terminally fails the created run when an unexpected queued callback error escapes", async () => {
@@ -276,7 +280,9 @@ describe("runLightweightScan", () => {
     expect(fake.calls.scans).toHaveLength(1);
     expect(fake.calls.health).toHaveLength(1);
     expect(fake.calls.releases).toEqual([SOURCE_IDS[0]]);
-    expect(fake.calls.completions[0]).toMatchObject({ status: "failed", completedSources: 0 });
+    expect(fake.calls.completions[0]).toMatchObject({ status: "failed" });
+    expect(fake.calls.completions[0]).not.toHaveProperty("expectedSources");
+    expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
   });
 
   it("passes requestedSourceId into leasing so the port leases and runs only that source", async () => {
@@ -293,22 +299,40 @@ describe("runLightweightScan", () => {
     expect(fake.calls.leases[0]?.limit).toBe(100);
     expect(fake.calls.attempts).toEqual([SOURCE_IDS[1]]);
     expect(fake.calls.releases).toEqual([SOURCE_IDS[1]]);
-    expect(fake.calls.completions[0]).toMatchObject({
-      expectedSources: 1,
-      completedSources: 1,
-    });
+    expect(fake.calls.completions[0]).not.toHaveProperty("expectedSources");
+    expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
   });
 
-  it("persists zero expected and completed sources when nothing is leased", async () => {
+  it("completes without caller-authored counts when nothing is leased", async () => {
     const fake = fakePorts({ sources: [] });
 
     const summary = await runLightweightScan(scheduledInput(fake.ports));
 
     expect(summary).toMatchObject({ sourcesSucceeded: 0, sourcesFailed: 0 });
-    expect(fake.calls.completions[0]).toMatchObject({
-      expectedSources: 0,
-      completedSources: 0,
+    expect(fake.calls.completions[0]).not.toHaveProperty("expectedSources");
+    expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
+  });
+
+  it("omits caller counts from normal and best-effort completion after source outcomes persist", async () => {
+    let completionAttempts = 0;
+    const fake = fakePorts({
+      sources: SOURCE_IDS.slice(0, 2).map((id) => source(id)),
+      completeRun: async () => {
+        completionAttempts += 1;
+        if (completionAttempts === 1) throw new Error("completion persistence failed");
+      },
     });
+
+    await expect(runLightweightScan(scheduledInput(fake.ports))).rejects.toThrow(
+      "completion persistence failed",
+    );
+
+    expect(fake.calls.scans).toHaveLength(2);
+    expect(fake.calls.completions.map(({ status }) => status)).toEqual(["complete", "failed"]);
+    for (const completion of fake.calls.completions) {
+      expect(completion).not.toHaveProperty("expectedSources");
+      expect(completion).not.toHaveProperty("completedSources");
+    }
   });
 
   it("caps adapter concurrency at three even when the caller asks for more", async () => {
@@ -987,7 +1011,6 @@ describe("runLightweightScan", () => {
     });
     expect(fake.calls.completions[0]).toMatchObject({
       status: "partial",
-      completedSources: 3,
       summary: {
         sourcesSucceeded: 2,
         sourcesFailed: 1,
@@ -995,6 +1018,8 @@ describe("runLightweightScan", () => {
         newGoalJobIds: [JOB_IDS[1]],
       },
     });
+    expect(fake.calls.completions[0]).not.toHaveProperty("expectedSources");
+    expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
   });
 });
 

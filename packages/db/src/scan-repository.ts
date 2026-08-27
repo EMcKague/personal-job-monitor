@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, gt, lte } from "drizzle-orm";
+import { and, eq, gt, lte, sql } from "drizzle-orm";
 import type { Database } from "./client";
 import type { JobTransaction } from "./job-repository";
 import {
@@ -45,8 +45,6 @@ export type CompleteScanRunInput = {
   id: string;
   status: Exclude<ScanStatus, "running">;
   finishedAt: Date;
-  expectedSources: number;
-  completedSources: number;
   summary: Record<string, unknown>;
 };
 
@@ -116,22 +114,22 @@ export async function completeScanRunInTransaction(
   tx: JobTransaction,
   input: CompleteScanRunInput,
 ): Promise<{ finalized: boolean; run: ScanRun }> {
-  if (
-    !Number.isInteger(input.expectedSources) ||
-    input.expectedSources < 0 ||
-    !Number.isInteger(input.completedSources) ||
-    input.completedSources < 0 ||
-    input.completedSources > input.expectedSources
-  ) {
-    throw new Error("completedSources must be between zero and expectedSources");
-  }
+  const [run] = await tx
+    .select()
+    .from(scanRuns)
+    .where(eq(scanRuns.id, input.id))
+    .limit(1)
+    .for("update");
+  if (!run) throw new Error(`scan run not found: ${input.id}`);
+  if (run.status !== "running") return { finalized: false, run };
+
+  const completedSources = await countDurableCompletedSources(tx, run.id, run.expectedSources);
   const [completed] = await tx
     .update(scanRuns)
     .set({
       status: input.status,
       finishedAt: input.finishedAt,
-      expectedSources: input.expectedSources,
-      completedSources: input.completedSources,
+      completedSources,
       summary: input.summary,
     })
     .where(and(eq(scanRuns.id, input.id), eq(scanRuns.status, "running")))
@@ -139,8 +137,20 @@ export async function completeScanRunInTransaction(
   if (completed) return { finalized: true, run: completed };
 
   const [existing] = await tx.select().from(scanRuns).where(eq(scanRuns.id, input.id)).limit(1);
-  if (!existing) throw new Error(`scan run not found: ${input.id}`);
+  if (!existing) throw new Error(`scan run not found after completion: ${input.id}`);
   return { finalized: false, run: existing };
+}
+
+async function countDurableCompletedSources(
+  tx: JobTransaction,
+  scanRunId: string,
+  expectedSources: number,
+): Promise<number> {
+  const [row] = await tx
+    .select({ count: sql<number>`count(distinct ${sourceScans.sourceId})::int` })
+    .from(sourceScans)
+    .where(eq(sourceScans.scanRunId, scanRunId));
+  return Math.min(row?.count ?? 0, expectedSources);
 }
 
 export async function listStaleBrowserRunIds(db: Database, now: Date): Promise<string[]> {
@@ -204,12 +214,14 @@ export async function finalizeStaleBrowserRunInTransaction(
     )
     .orderBy(jobEvents.jobId);
   const jobIds = [...new Set(discovered.map(({ jobId }) => jobId))].sort();
+  const completedSources = await countDurableCompletedSources(tx, run.id, run.expectedSources);
 
   const [completed] = await tx
     .update(scanRuns)
     .set({
       status: "partial",
       finishedAt: input.now,
+      completedSources,
       summary: { ...run.summary, newApplyNowJobIds: jobIds, staleFinalized: true },
     })
     .where(and(eq(scanRuns.id, run.id), eq(scanRuns.status, "running")))

@@ -92,12 +92,11 @@ export type ScanPorts = {
     lastJobCount?: number;
   }): Promise<void>;
   releaseSourceLease(input: { sourceId: string; scanRunId: string }): Promise<void>;
+  /** Terminal counts are derived from durable leases and source scans by the persistence port. */
   completeRun(input: {
     scanRunId: string;
     status: "complete" | "partial" | "failed";
     finishedAt: Date;
-    expectedSources: number;
-    completedSources: number;
     summary: Omit<ScanSummary, "scanRunId" | "skipped">;
   }): Promise<void>;
 };
@@ -538,15 +537,12 @@ async function bestEffortFailRun(
   ports: ScanPorts,
   scanRunId: string,
   fallbackTime: Date,
-  expectedSources = 0,
 ): Promise<void> {
   try {
     await ports.completeRun({
       scanRunId,
       status: "failed",
       finishedAt: safeNow(ports, fallbackTime),
-      expectedSources,
-      completedSources: 0,
       summary: {
         sourcesSucceeded: 0,
         sourcesFailed: 0,
@@ -582,7 +578,6 @@ export async function runLightweightScan(input: RunLightweightScanInput): Promis
     return emptySummary(created.scanRunId, true);
   }
 
-  let expectedSources = 0;
   try {
     const leased = await input.ports.leaseSources({
       runtime: "vercel",
@@ -592,7 +587,6 @@ export async function runLightweightScan(input: RunLightweightScanInput): Promis
       now: input.now,
       leaseMs: SOURCE_LEASE_MS,
     });
-    expectedSources = leased.length;
     const deadlineAt = input.now.getTime() + limits.deadlineMs;
     const limit = pLimit(limits.concurrency);
     const settled = await Promise.allSettled(
@@ -629,13 +623,11 @@ export async function runLightweightScan(input: RunLightweightScanInput): Promis
       scanRunId: created.scanRunId,
       status: runStatus(sourcesSucceeded, sourcesFailed),
       finishedAt: input.ports.now(),
-      expectedSources,
-      completedSources: outcomes.length,
       summary,
     });
     return { scanRunId: created.scanRunId, skipped: false, ...summary };
   } catch (error) {
-    await bestEffortFailRun(input.ports, created.scanRunId, input.now, expectedSources);
+    await bestEffortFailRun(input.ports, created.scanRunId, input.now);
     throw error;
   }
 }
