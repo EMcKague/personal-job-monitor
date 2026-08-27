@@ -137,6 +137,35 @@ describe("static HTML parser", () => {
     ]);
   });
 
+  it("deduplicates tracking variants with the core canonical identity rules", () => {
+    const posting = (identifier: string | null, url: string) =>
+      `{"@type":"JobPosting",${identifier === null ? "" : `"identifier":"${identifier}",`}"title":"Engineer","url":"${url}"}`;
+    const parse = (rows: string[]) =>
+      parseStaticHtml({
+        html: `<script type="application/ld+json">[${rows.join(",")}]</script>`,
+        baseUrl: source.url,
+      }).jobs;
+
+    for (const rows of [
+      [posting("stable", "/jobs/shared"), posting(null, "/jobs/shared?utm_source=feed")],
+      [posting(null, "/jobs/shared?utm_source=feed"), posting("stable", "/jobs/shared")],
+    ]) {
+      expect(parse(rows).map(({ sourceJobId }) => sourceJobId)).toEqual(["stable"]);
+    }
+    expect(
+      parse([
+        posting("stable-a", "/jobs/shared?utm_source=one"),
+        posting("stable-b", "/jobs/shared?utm_source=two"),
+      ]).map(({ sourceJobId }) => sourceJobId),
+    ).toEqual(["stable-a", "stable-b"]);
+    expect(
+      parse([
+        posting(null, "/jobs/shared?utm_source=one"),
+        posting(null, "/jobs/shared?utm_source=two"),
+      ]),
+    ).toHaveLength(1);
+  });
+
   it("matches only complete structured compensation interval units", () => {
     const units = [
       ["daylight", null],

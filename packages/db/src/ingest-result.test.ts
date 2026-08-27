@@ -206,6 +206,42 @@ describe("transactional scrape-result ingestion", () => {
     expect(version).toEqual(current);
   });
 
+  it("updates expiry by observation chronology without creating content history or events", async () => {
+    const initialExpiry = "2026-09-01T23:59:59.000Z";
+    await ingestScrapeResult(
+      testDb,
+      await createInput(firstInput.source, softwareJob({ sourceValidThrough: initialExpiry })),
+    );
+    const laterAt = new Date("2026-08-26T13:00:00.000Z");
+    const laterExpiry = "2026-10-01T23:59:59.000Z";
+    const later = await createInput(
+      firstInput.source,
+      softwareJob({ sourceValidThrough: laterExpiry }),
+    );
+
+    const summary = await ingestScrapeResult(testDb, { ...later, observedAt: laterAt });
+
+    expect(summary).toMatchObject({ discovered: 0, updated: 0, reactivated: 0 });
+    expect(await countRows(jobVersions)).toBe(1);
+    expect(await countRows(jobEvents)).toBe(1);
+    expect((await getOnlyJob()).sourceValidThrough).toEqual(new Date(laterExpiry));
+    const [historical] = await testDb.select().from(jobVersions);
+    expect(historical?.sourceValidThrough).toEqual(new Date(initialExpiry));
+
+    const stale = await createInput(
+      firstInput.source,
+      softwareJob({ sourceValidThrough: "2026-08-01T23:59:59.000Z" }),
+    );
+    await ingestScrapeResult(testDb, {
+      ...stale,
+      observedAt: new Date("2026-08-26T12:30:00.000Z"),
+    });
+
+    expect((await getOnlyJob()).sourceValidThrough).toEqual(new Date(laterExpiry));
+    expect(await countRows(jobVersions)).toBe(1);
+    expect(await countRows(jobEvents)).toBe(1);
+  });
+
   it("is idempotent for an identical repeated observation", async () => {
     await ingestScrapeResult(testDb, firstInput);
     const repeatedInput = await createInput(firstInput.source, softwareJob());

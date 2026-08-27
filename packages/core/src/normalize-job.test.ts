@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ScrapedJob } from "./contracts";
-import { normalizeScrapedJob } from "./normalize-job";
+import { normalizeCanonicalJobUrl, normalizeScrapedJob } from "./normalize-job";
 
 const scrapedJob: ScrapedJob = {
   sourceJobId: "job-9",
@@ -26,6 +26,14 @@ const scrapedJob: ScrapedJob = {
 };
 
 describe("normalizeScrapedJob", () => {
+  it("exports the canonical job identity normalization used by ingestion", () => {
+    expect(
+      normalizeCanonicalJobUrl(
+        "https://careers.example.com/jobs/shared?utm_source=feed&z=2&a=1&gh_src=board",
+      ),
+    ).toBe("https://careers.example.com/jobs/shared?a=1&z=2");
+  });
+
   it("sanitizes HTML, stabilizes whitespace, and normalizes canonical structured fields", () => {
     const normalized = normalizeScrapedJob(scrapedJob);
 

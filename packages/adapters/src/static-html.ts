@@ -1,6 +1,7 @@
 import {
   ScrapeResultSchema,
   ScrapedJobSchema,
+  normalizeCanonicalJobUrl,
   type Compensation,
   type Diagnostic,
   type ScrapedJob,
@@ -234,12 +235,15 @@ function validateSelectorSyntax($: CheerioAPI, config: StaticHtmlConfig): void {
 
 function deduplicate(jobs: ScrapedJob[]): ScrapedJob[] {
   const stableUrls = new Set(
-    jobs.filter(({ sourceJobId }) => sourceJobId !== null).map(({ canonicalUrl }) => canonicalUrl),
+    jobs
+      .filter(({ sourceJobId }) => sourceJobId !== null)
+      .map(({ canonicalUrl }) => normalizeCanonicalJobUrl(canonicalUrl)),
   );
   const seen = new Set<string>();
   return jobs.filter((job) => {
-    if (job.sourceJobId === null && stableUrls.has(job.canonicalUrl)) return false;
-    const key = job.sourceJobId === null ? `url:${job.canonicalUrl}` : `id:${job.sourceJobId}`;
+    const normalizedUrl = normalizeCanonicalJobUrl(job.canonicalUrl);
+    if (job.sourceJobId === null && stableUrls.has(normalizedUrl)) return false;
+    const key = job.sourceJobId === null ? `url:${normalizedUrl}` : `id:${job.sourceJobId}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

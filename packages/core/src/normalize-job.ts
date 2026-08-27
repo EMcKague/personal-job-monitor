@@ -76,7 +76,7 @@ function textFromHtml(html: string): string {
   return normalizeText(collect($.root().contents()));
 }
 
-function normalizeCanonicalUrl(value: string): string {
+export function normalizeCanonicalJobUrl(value: string): string {
   const url = new URL(value);
   for (const key of [...url.searchParams.keys()]) {
     if (/^utm_/i.test(key) || key.toLowerCase() === "gh_src" || key.toLowerCase() === "lever-source") {
@@ -121,7 +121,7 @@ function contentHash(input: {
 }
 
 export function normalizeScrapedJob(job: ScrapedJob): NormalizedJob {
-  const canonicalUrl = normalizeCanonicalUrl(job.canonicalUrl);
+  const canonicalUrl = normalizeCanonicalJobUrl(job.canonicalUrl);
   const title = normalizeText(job.title);
   const locations = normalizeLocations(job.locations);
   const compensation = normalizeCompensation(job.compensation);

@@ -71,6 +71,42 @@ describe("source detection", () => {
     });
   });
 
+  it("does not treat human-verification text in JSON-LD or a selector job as a challenge", async () => {
+    const jsonLd = await detectSource({
+      url: "https://careers.example.com/jobs",
+      fetch: htmlFetch(`<body><script type="application/ld+json">{
+        "@type":"JobPosting","identifier":"human-verification","title":"Human Verification Engineer","url":"/jobs/human-verification"
+      }</script><main>Open roles</main></body>`),
+    });
+    const selector = await detectSource({
+      url: "https://careers.example.com/jobs",
+      fetch: htmlFetch(
+        '<article class="opening"><h2 class="title">Human Verification Engineer</h2><a class="apply" href="/jobs/human-verification"></a></article>',
+      ),
+      staticConfig: {
+        itemSelector: ".opening",
+        titleSelector: ".title",
+        urlSelector: ".apply",
+      },
+    });
+
+    expect(jsonLd).toMatchObject({ adapterType: "static-html", diagnostics: [] });
+    expect(selector).toMatchObject({ adapterType: "static-html", diagnostics: [] });
+  });
+
+  it("treats an exact human-verification heading as challenge evidence", async () => {
+    const result = await detectSource({
+      url: "https://careers.example.com/jobs",
+      fetch: htmlFetch("<h1>Human Verification</h1><p>Please continue below.</p>"),
+    });
+
+    expect(result).toMatchObject({
+      adapterType: "unsupported",
+      confidence: "high",
+      diagnostics: [{ category: "captcha_detected" }],
+    });
+  });
+
   it("does not classify lookalike or credential-bearing ATS hosts as official", async () => {
     for (const url of [
       "https://jobs.lever.co.attacker.example/acme",

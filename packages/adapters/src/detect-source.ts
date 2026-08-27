@@ -68,11 +68,18 @@ function notice(category: Diagnostic["category"], message: string, retryable = f
 
 function blockedEvidence(html: string, status: number): Diagnostic | null {
   const $ = load(html);
-  const visible = $("body").text().replace(/\s+/g, " ").slice(0, 20_000);
-  const challengeText = $("title, h1, h2, [role='heading']")
-    .text()
-    .replace(/\s+/g, " ")
-    .slice(0, 4_000);
+  const visibleRoot = $("body").clone();
+  visibleRoot.find("script, style, noscript, template, [hidden], [aria-hidden='true']").remove();
+  const visible = visibleRoot.text().replace(/\s+/g, " ").slice(0, 20_000);
+  const challengeHeadings = $("title, h1, h2, [role='heading']")
+    .toArray()
+    .map((element) => $(element).text().replace(/\s+/g, " ").trim().slice(0, 500));
+  const exactCaptchaHeading = challengeHeadings.some((heading) =>
+    /^(?:captcha|human verification|verify (?:that )?you are human)$/i.test(heading),
+  );
+  const exactDenialHeading = challengeHeadings.some((heading) =>
+    /^(?:access denied|403 forbidden|request blocked)$/i.test(heading),
+  );
   const captchaMarkup =
     $(
       ".g-recaptcha, .h-captcha, [data-sitekey], iframe[src*='recaptcha'], iframe[src*='hcaptcha'], #challenge-running, [data-cf-challenge]",
@@ -80,8 +87,8 @@ function blockedEvidence(html: string, status: number): Diagnostic | null {
   if (
     captchaMarkup ||
     /\b(?:please\s+)?(?:complete|solve)(?:\s+the)?\s+captcha\b/i.test(visible) ||
-    /\b(?:verify (?:that )?you are human|human verification)\b/i.test(visible) ||
-    /^\s*captcha\s*$/i.test(challengeText)
+    /\bverify (?:that )?you are human\b/i.test(visible) ||
+    exactCaptchaHeading
   ) {
     return notice(
       "captcha_detected",
@@ -99,8 +106,9 @@ function blockedEvidence(html: string, status: number): Diagnostic | null {
     status === 401 ||
     status === 403 ||
     status === 451 ||
+    exactDenialHeading ||
     /\b(?:access denied|request (?:has been )?blocked|automated access (?:is )?denied|403 forbidden)\b/i.test(
-      `${challengeText} ${visible}`,
+      visible,
     )
   ) {
     return notice("browser_blocked", "The careers page denied automated access.");
