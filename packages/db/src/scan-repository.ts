@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import { and, eq, gt, lte, sql } from "drizzle-orm";
 import type { Database } from "./client";
 import type { JobTransaction } from "./job-repository";
+import { immediateOutboxDetails } from "./notification-repository";
 import {
   scanRuns,
   jobEvents,
@@ -229,14 +229,14 @@ export async function finalizeStaleBrowserRunInTransaction(
   if (!completed) return { finalized: false, outboxId: null, jobIds: [] };
 
   if (jobIds.length === 0) return { finalized: true, outboxId: null, jobIds };
-  const digest = createHash("sha256").update(jobIds.join(",")).digest("hex");
-  const idempotencyKey = `immediate:${run.id}:${digest}`;
+  const details = immediateOutboxDetails(run.id, jobIds);
+  if (!details) return { finalized: true, outboxId: null, jobIds };
   const [outbox] = await tx
     .insert(notificationOutbox)
     .values({
       type: "immediate",
-      idempotencyKey,
-      payload: { scanRunId: run.id, jobIds },
+      idempotencyKey: details.idempotencyKey,
+      payload: details.payload,
       nextAttemptAt: input.now,
       createdAt: input.now,
       updatedAt: input.now,
@@ -247,7 +247,7 @@ export async function finalizeStaleBrowserRunInTransaction(
     const [existing] = await tx
       .select({ id: notificationOutbox.id })
       .from(notificationOutbox)
-      .where(eq(notificationOutbox.idempotencyKey, idempotencyKey))
+      .where(eq(notificationOutbox.idempotencyKey, details.idempotencyKey))
       .limit(1);
     if (!existing) throw new Error(`stale-run outbox could not be reloaded: ${run.id}`);
     return { finalized: true, outboxId: existing.id, jobIds };

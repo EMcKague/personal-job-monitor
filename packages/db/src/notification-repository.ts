@@ -1,6 +1,13 @@
+import { createHash } from "node:crypto";
 import { and, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Database } from "./client";
-import { notificationOutbox, type NotificationType, type OutboxRecord } from "./schema";
+import type { JobTransaction } from "./job-repository";
+import {
+  notificationOutbox,
+  notifications,
+  type NotificationType,
+  type OutboxRecord,
+} from "./schema";
 
 export type EnqueueOutboxInput = {
   type: NotificationType;
@@ -24,6 +31,45 @@ export type FailedOutboxInput = {
   error: string;
   terminal: boolean;
 };
+
+export type ImmediateOutboxDetails = {
+  idempotencyKey: string;
+  payload: { scanRunId: string; jobIds: string[] };
+};
+
+type NotificationHistoryInput = {
+  outboxId: string;
+  claimToken: string;
+  scanRunId: string | null;
+  jobIds: string[];
+  type: NotificationType;
+  recipient: string;
+};
+
+export type RecordDeliveredOutboxInput = NotificationHistoryInput & {
+  deliveredAt: Date;
+  resendMessageId: string;
+};
+
+export type RecordFailedOutboxInput = NotificationHistoryInput & {
+  failedAt: Date;
+  nextAttemptAt: Date;
+  error: string;
+  terminal: boolean;
+};
+
+export function immediateOutboxDetails(
+  scanRunId: string,
+  jobIds: readonly string[],
+): ImmediateOutboxDetails | null {
+  const sortedJobIds = [...new Set(jobIds)].sort();
+  if (sortedJobIds.length === 0) return null;
+  const digest = createHash("sha256").update(sortedJobIds.join(",")).digest("hex");
+  return {
+    idempotencyKey: `immediate:${scanRunId}:${digest}`,
+    payload: { scanRunId, jobIds: sortedJobIds },
+  };
+}
 
 export async function enqueueOutbox(
   db: Database,
@@ -95,7 +141,14 @@ export async function markOutboxDelivered(
   db: Database,
   input: DeliveredOutboxInput,
 ): Promise<void> {
-  const [updated] = await db
+  await db.transaction((tx) => markOutboxDeliveredInTransaction(tx, input));
+}
+
+async function markOutboxDeliveredInTransaction(
+  tx: JobTransaction,
+  input: DeliveredOutboxInput,
+): Promise<void> {
+  const [updated] = await tx
     .update(notificationOutbox)
     .set({
       status: "delivered",
@@ -116,7 +169,14 @@ export async function markOutboxDelivered(
 }
 
 export async function markOutboxFailed(db: Database, input: FailedOutboxInput): Promise<void> {
-  const [updated] = await db
+  await db.transaction((tx) => markOutboxFailedInTransaction(tx, input));
+}
+
+async function markOutboxFailedInTransaction(
+  tx: JobTransaction,
+  input: FailedOutboxInput,
+): Promise<void> {
+  const [updated] = await tx
     .update(notificationOutbox)
     .set({
       status: input.terminal ? "failed" : "pending",
@@ -136,4 +196,89 @@ export async function markOutboxFailed(db: Database, input: FailedOutboxInput): 
     )
     .returning({ id: notificationOutbox.id });
   if (!updated) throw new Error(`outbox claim is not active: ${input.id}`);
+}
+
+export async function recordOutboxDelivered(
+  db: Database,
+  input: RecordDeliveredOutboxInput,
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    await markOutboxDeliveredInTransaction(tx, {
+      id: input.outboxId,
+      claimToken: input.claimToken,
+      deliveredAt: input.deliveredAt,
+    });
+
+    await tx
+      .insert(notifications)
+      .values({
+        outboxId: input.outboxId,
+        scanRunId: input.scanRunId,
+        jobIds: input.jobIds,
+        type: input.type,
+        recipient: input.recipient,
+        status: "delivered",
+        resendMessageId: input.resendMessageId,
+        errorMessage: null,
+        sentAt: input.deliveredAt,
+        createdAt: input.deliveredAt,
+      })
+      .onConflictDoUpdate({
+        target: notifications.outboxId,
+        set: {
+          scanRunId: input.scanRunId,
+          jobIds: input.jobIds,
+          type: input.type,
+          recipient: input.recipient,
+          status: "delivered",
+          resendMessageId: input.resendMessageId,
+          errorMessage: null,
+          sentAt: input.deliveredAt,
+        },
+      });
+  });
+}
+
+export async function recordOutboxFailed(
+  db: Database,
+  input: RecordFailedOutboxInput,
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    await markOutboxFailedInTransaction(tx, {
+      id: input.outboxId,
+      claimToken: input.claimToken,
+      failedAt: input.failedAt,
+      nextAttemptAt: input.nextAttemptAt,
+      error: input.error,
+      terminal: input.terminal,
+    });
+
+    await tx
+      .insert(notifications)
+      .values({
+        outboxId: input.outboxId,
+        scanRunId: input.scanRunId,
+        jobIds: input.jobIds,
+        type: input.type,
+        recipient: input.recipient,
+        status: "failed",
+        resendMessageId: null,
+        errorMessage: input.error,
+        sentAt: null,
+        createdAt: input.failedAt,
+      })
+      .onConflictDoUpdate({
+        target: notifications.outboxId,
+        set: {
+          scanRunId: input.scanRunId,
+          jobIds: input.jobIds,
+          type: input.type,
+          recipient: input.recipient,
+          status: "failed",
+          resendMessageId: null,
+          errorMessage: input.error,
+          sentAt: null,
+        },
+      });
+  });
 }
