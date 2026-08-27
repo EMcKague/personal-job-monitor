@@ -70,16 +70,29 @@ function blockedEvidence(html: string, status: number): Diagnostic | null {
   const $ = load(html);
   const visibleRoot = $("body").clone();
   visibleRoot.find("script, style, noscript, template, [hidden], [aria-hidden='true']").remove();
+  visibleRoot.find("[style]").each((_index, element) => {
+    const declarations = ($(element).attr("style") ?? "").split(";");
+    const hidden = declarations.some((declaration) =>
+      /^(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))(?:\s*!important)?$/i.test(
+        declaration.trim(),
+      ),
+    );
+    if (hidden) $(element).remove();
+  });
   const visible = visibleRoot.text().replace(/\s+/g, " ").slice(0, 20_000);
-  const challengeHeadings = $("title, h1, h2, [role='heading']")
+  const challengeHeadings = visibleRoot
+    .find("h1, h2, [role='heading']")
     .toArray()
     .map((element) => $(element).text().replace(/\s+/g, " ").trim().slice(0, 500));
-  const exactCaptchaHeading = challengeHeadings.some((heading) =>
-    /^(?:captcha|human verification|verify (?:that )?you are human)$/i.test(heading),
-  );
-  const exactDenialHeading = challengeHeadings.some((heading) =>
-    /^(?:access denied|403 forbidden|request blocked)$/i.test(heading),
-  );
+  const title = $("title").first().text().replace(/\s+/g, " ").trim().slice(0, 500);
+  const isExactCaptchaHeading = (heading: string): boolean =>
+    /^(?:captcha|human verification|verify (?:that )?you are human)$/i.test(heading);
+  const isExactDenialHeading = (heading: string): boolean =>
+    /^(?:access denied|403 forbidden|request blocked)$/i.test(heading);
+  const exactCaptchaHeading =
+    isExactCaptchaHeading(title) || challengeHeadings.some(isExactCaptchaHeading);
+  const exactDenialHeading =
+    isExactDenialHeading(title) || challengeHeadings.some(isExactDenialHeading);
   const captchaMarkup =
     $(
       ".g-recaptcha, .h-captcha, [data-sitekey], iframe[src*='recaptcha'], iframe[src*='hcaptcha'], #challenge-running, [data-cf-challenge]",

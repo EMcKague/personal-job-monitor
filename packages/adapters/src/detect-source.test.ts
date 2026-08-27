@@ -107,6 +107,40 @@ describe("source detection", () => {
     });
   });
 
+  it("ignores challenge headings in template and hidden content on a valid static board", async () => {
+    const result = await detectSource({
+      url: "https://careers.example.com/jobs",
+      fetch: htmlFetch(`<body>
+        <template><h1>Human Verification</h1></template>
+        <h1 hidden>Human Verification</h1>
+        <h2 aria-hidden="true">CAPTCHA</h2>
+        <div role="heading" style="display: none">Access Denied</div>
+        <div role="heading" style="visibility: hidden">CAPTCHA</div>
+        <script type="application/ld+json">{
+          "@type":"JobPosting","identifier":"visible-job","title":"Software Engineer","url":"/jobs/visible-job"
+        }</script>
+        <main>Open roles</main>
+      </body>`),
+    });
+
+    expect(result).toMatchObject({ adapterType: "static-html", diagnostics: [] });
+  });
+
+  it("recognizes a visible exact challenge heading after removing hidden descendants", async () => {
+    const result = await detectSource({
+      url: "https://careers.example.com/jobs",
+      fetch: htmlFetch(
+        "<h1>Human <span hidden>Engineering</span>Verification</h1><main>Continue below.</main>",
+      ),
+    });
+
+    expect(result).toMatchObject({
+      adapterType: "unsupported",
+      confidence: "high",
+      diagnostics: [{ category: "captcha_detected" }],
+    });
+  });
+
   it("does not classify lookalike or credential-bearing ATS hosts as official", async () => {
     for (const url of [
       "https://jobs.lever.co.attacker.example/acme",
