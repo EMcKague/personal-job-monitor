@@ -91,4 +91,19 @@ describe("nextSourceHealth", () => {
       consecutiveBudgetFailures: 0,
     });
   });
+
+  it("preserves health and both counters for global queue pressure", () => {
+    expect(
+      nextSourceHealth({
+        currentStatus: "warning",
+        consecutiveFailures: 1,
+        consecutiveBudgetFailures: 1,
+        outcome: "neutral",
+      }),
+    ).toEqual({
+      status: "warning",
+      consecutiveFailures: 1,
+      consecutiveBudgetFailures: 1,
+    });
+  });
 });

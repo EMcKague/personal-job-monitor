@@ -1,7 +1,15 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { companies, jobs, notificationOutbox, notifications, sources } from "./schema";
+import {
+  companies,
+  jobEvents,
+  jobs,
+  notificationOutbox,
+  notifications,
+  scanRuns,
+  sources,
+} from "./schema";
 import {
   archiveSource,
   createCompany,
@@ -11,7 +19,12 @@ import {
   releaseSourceLease,
   updateSource,
 } from "./company-source-repository";
-import { completeScanRun, createScanRun, recordSourceScan } from "./scan-repository";
+import {
+  completeScanRun,
+  createScanRun,
+  finalizeStaleBrowserRun,
+  recordSourceScan,
+} from "./scan-repository";
 import {
   claimOutbox,
   enqueueOutbox,
@@ -369,6 +382,58 @@ describe("source leases", () => {
     }
   });
 
+  it("leases only the requested source and caps a requested lease at one", async () => {
+    const first = await createActiveSource("Requested First");
+    const requested = await createActiveSource("Requested Second");
+
+    const leased = await leaseSources(testDb, {
+      runtime: "vercel",
+      scanRunId: randomUUID(),
+      requestedSourceId: requested.source.id,
+      limit: 100,
+      now: noon,
+      leaseMs: 300_000,
+    });
+
+    expect(leased.map(({ id }) => id)).toEqual([requested.source.id]);
+    const [storedFirst] = await testDb
+      .select()
+      .from(sources)
+      .where(eq(sources.id, first.source.id));
+    expect(storedFirst?.leaseOwner).toBeNull();
+  });
+
+  it("atomically gives one concurrent caller the requested source and never substitutes another", async () => {
+    const requested = await createActiveSource("Concurrent Requested");
+    const unrelated = await createActiveSource("Concurrent Unrelated");
+    const peer = createPeerDatabase();
+    try {
+      const scanRunIds = [randomUUID(), randomUUID()];
+      const results = await Promise.all(
+        scanRunIds.map((scanRunId, index) =>
+          leaseSources(index === 0 ? testDb : peer, {
+            runtime: "vercel",
+            scanRunId,
+            requestedSourceId: requested.source.id,
+            limit: 100,
+            now: noon,
+            leaseMs: 300_000,
+          }),
+        ),
+      );
+
+      expect(results.flat().map(({ id }) => id)).toEqual([requested.source.id]);
+      expect(results.flat().some(({ id }) => id === unrelated.source.id)).toBe(false);
+      const [storedUnrelated] = await testDb
+        .select()
+        .from(sources)
+        .where(eq(sources.id, unrelated.source.id));
+      expect(storedUnrelated?.leaseOwner).toBeNull();
+    } finally {
+      await peer.close();
+    }
+  });
+
   it.each(["paused", "unsupported", "policy_blocked", "cost_blocked"] as const)(
     "does not lease a %s source",
     async (status) => {
@@ -466,6 +531,126 @@ describe("scan repository", () => {
         summary: {},
       }),
     ).rejects.toThrow();
+  });
+
+  it("atomically finalizes one stale browser run and stages one deterministic immediate outbox", async () => {
+    const { company, source } = await createActiveSource("Stale Browser", "github_actions");
+    const startedAt = new Date(noon.getTime() - 21 * 60_000);
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "browser:stale-with-jobs",
+      runtime: "github_actions",
+      trigger: "schedule",
+      slot: "morning-scan",
+      localDate: "2026-08-26",
+      startedAt,
+      expectedSources: 1,
+    });
+    const sourceScan = await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: source.id,
+      adapterType: source.adapterType,
+      startedAt,
+      finishedAt: new Date(startedAt.getTime() + 1_000),
+      durationMs: 1_000,
+      observedCount: 2,
+      complete: true,
+      status: "healthy",
+      diagnostics: [],
+    });
+    const insertedJobs = await testDb
+      .insert(jobs)
+      .values(
+        ["b", "a"].map((suffix) => ({
+          sourceId: source.id,
+          companyId: company.id,
+          sourceJobId: `job-${suffix}`,
+          canonicalUrl: `https://example.com/jobs/${suffix}`,
+          title: `Software Engineer ${suffix}`,
+          titleFamily: "software_engineer",
+          matchCategory: "apply_now" as const,
+          remoteStatus: "unknown" as const,
+          contentHash: `hash-${suffix}`,
+        })),
+      )
+      .returning({ id: jobs.id });
+    await testDb.insert(jobEvents).values(
+      insertedJobs.map(({ id }) => ({
+        scanRunId: run.id,
+        sourceScanId: sourceScan.id,
+        jobId: id,
+        eventType: "discovered" as const,
+        matchCategory: "apply_now" as const,
+        createdAt: noon,
+      })),
+    );
+    const peer = createPeerDatabase();
+    try {
+      const results = await Promise.all([
+        finalizeStaleBrowserRun(testDb, { scanRunId: run.id, now: noon }),
+        finalizeStaleBrowserRun(peer, { scanRunId: run.id, now: noon }),
+      ]);
+      const sortedIds = insertedJobs.map(({ id }) => id).sort();
+      const digest = createHash("sha256").update(sortedIds.join(",")).digest("hex");
+
+      expect(results.filter(({ finalized }) => finalized)).toHaveLength(1);
+      expect(results.filter(({ finalized }) => !finalized)).toHaveLength(1);
+      expect(await testDb.select().from(notificationOutbox)).toEqual([
+        expect.objectContaining({
+          type: "immediate",
+          idempotencyKey: `immediate:${run.id}:${digest}`,
+          payload: { scanRunId: run.id, jobIds: sortedIds },
+          status: "pending",
+        }),
+      ]);
+      const [storedRun] = await testDb.select().from(scanRuns).where(eq(scanRuns.id, run.id));
+      expect(storedRun).toMatchObject({ status: "partial", finishedAt: noon });
+    } finally {
+      await peer.close();
+    }
+  });
+
+  it("rechecks workflow and source-lease expiry and finalizes without outbox when no matches exist", async () => {
+    const liveWorkflow = await createScanRun(testDb, {
+      idempotencyKey: "browser:workflow-live",
+      runtime: "github_actions",
+      trigger: "schedule",
+      startedAt: new Date(noon.getTime() - 19 * 60_000),
+      expectedSources: 0,
+    });
+    const activeLease = await createScanRun(testDb, {
+      idempotencyKey: "browser:lease-live",
+      runtime: "github_actions",
+      trigger: "schedule",
+      startedAt: new Date(noon.getTime() - 21 * 60_000),
+      expectedSources: 1,
+    });
+    const { source } = await createActiveSource("Active Browser Lease", "github_actions");
+    await leaseSources(testDb, {
+      runtime: "github_actions",
+      scanRunId: activeLease.run.id,
+      requestedSourceId: source.id,
+      limit: 1,
+      now: noon,
+      leaseMs: 60_000,
+    });
+    const noMatches = await createScanRun(testDb, {
+      idempotencyKey: "browser:stale-empty",
+      runtime: "github_actions",
+      trigger: "schedule",
+      startedAt: new Date(noon.getTime() - 21 * 60_000),
+      expectedSources: 0,
+    });
+
+    await expect(
+      finalizeStaleBrowserRun(testDb, { scanRunId: liveWorkflow.run.id, now: noon }),
+    ).resolves.toEqual({ finalized: false, outboxId: null, jobIds: [] });
+    await expect(
+      finalizeStaleBrowserRun(testDb, { scanRunId: activeLease.run.id, now: noon }),
+    ).resolves.toEqual({ finalized: false, outboxId: null, jobIds: [] });
+    await expect(
+      finalizeStaleBrowserRun(testDb, { scanRunId: noMatches.run.id, now: noon }),
+    ).resolves.toEqual({ finalized: true, outboxId: null, jobIds: [] });
+    expect(await testDb.select().from(notificationOutbox)).toHaveLength(0);
   });
 });
 

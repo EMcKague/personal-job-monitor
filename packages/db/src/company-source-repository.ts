@@ -67,6 +67,7 @@ export type SourceWithCompany = Source & { company: Company };
 export type LeaseSourcesInput = {
   runtime: SourceRuntime;
   scanRunId: string;
+  requestedSourceId?: string;
   limit: number;
   now: Date;
   leaseMs: number;
@@ -184,20 +185,22 @@ export async function leaseSources(
 ): Promise<SourceWithCompany[]> {
   if (input.limit <= 0 || input.leaseMs <= 0) return [];
   return db.transaction(async (tx) => {
+    const conditions = [
+      eq(sources.runtime, input.runtime),
+      eq(sources.active, true),
+      isNull(sources.archivedAt),
+      inArray(sources.status, ["healthy", "warning", "failing"]),
+      or(isNull(sources.leaseExpiresAt), lte(sources.leaseExpiresAt, input.now)),
+    ];
+    if (input.requestedSourceId !== undefined) {
+      conditions.push(eq(sources.id, input.requestedSourceId));
+    }
     const selected = await tx
       .select({ id: sources.id })
       .from(sources)
-      .where(
-        and(
-          eq(sources.runtime, input.runtime),
-          eq(sources.active, true),
-          isNull(sources.archivedAt),
-          inArray(sources.status, ["healthy", "warning", "failing"]),
-          or(isNull(sources.leaseExpiresAt), lte(sources.leaseExpiresAt, input.now)),
-        ),
-      )
+      .where(and(...conditions))
       .orderBy(sources.createdAt, sources.id)
-      .limit(input.limit)
+      .limit(input.requestedSourceId === undefined ? input.limit : 1)
       .for("update", { skipLocked: true });
     if (selected.length === 0) return [];
 

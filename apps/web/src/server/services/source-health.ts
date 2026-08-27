@@ -4,7 +4,7 @@ export type HealthTransitionInput = {
   currentStatus: SourceStatus;
   consecutiveFailures: number;
   consecutiveBudgetFailures: number;
-  outcome: "success" | "failure" | "policy" | "budget";
+  outcome: "success" | "failure" | "policy" | "budget" | "neutral";
 };
 
 export type SourceHealthUpdate = {
@@ -17,6 +17,13 @@ export function nextSourceHealth(input: HealthTransitionInput): SourceHealthUpda
   if (input.currentStatus === "paused") {
     return {
       status: "paused",
+      consecutiveFailures: input.consecutiveFailures,
+      consecutiveBudgetFailures: input.consecutiveBudgetFailures,
+    };
+  }
+  if (input.outcome === "neutral") {
+    return {
+      status: input.currentStatus,
       consecutiveFailures: input.consecutiveFailures,
       consecutiveBudgetFailures: input.consecutiveBudgetFailures,
     };

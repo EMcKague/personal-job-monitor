@@ -5,8 +5,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { applyMigrations, testDb, truncateAll } from "../../../scripts/test-database";
 import { createDatabase } from "./client";
 import { createCompany, createSource, type SourceWithCompany } from "./company-source-repository";
-import { ingestScrapeResult, type IngestScrapeResultInput } from "./ingest-result";
-import { createScanRun } from "./scan-repository";
+import {
+  ingestScrapeResult,
+  ingestScrapeResultWithSourceScan,
+  type IngestScrapeResultInput,
+} from "./ingest-result";
+import { createScanRun, recordSourceScan } from "./scan-repository";
 import { jobEvents, jobs, jobVersions, sourceScans, sources } from "./schema";
 
 const observedAt = new Date("2026-08-26T12:00:00Z");
@@ -144,6 +148,90 @@ async function getOnlyJob() {
 }
 
 describe("transactional scrape-result ingestion", () => {
+  it("atomically creates the source scan used by job versions and events", async () => {
+    await testDb.delete(sourceScans);
+    const startedAt = new Date(firstInput.result.startedAt);
+    const finishedAt = new Date(firstInput.result.finishedAt);
+
+    const persisted = await ingestScrapeResultWithSourceScan(testDb, {
+      scanRunId: firstInput.scanRunId,
+      source: firstInput.source,
+      result: firstInput.result,
+      observedAt: firstInput.observedAt,
+      sourceScan: {
+        adapterType: firstInput.source.adapterType,
+        startedAt,
+        finishedAt,
+        durationMs: finishedAt.getTime() - startedAt.getTime(),
+        observedCount: firstInput.result.jobs.length,
+        complete: true,
+        status: "healthy",
+        diagnostics: [],
+      },
+    });
+
+    expect(persisted.summary.discovered).toBe(1);
+    const [storedScan] = await testDb.select().from(sourceScans);
+    const [version] = await testDb.select().from(jobVersions);
+    const [event] = await testDb.select().from(jobEvents);
+    expect(storedScan?.id).toBe(persisted.sourceScan.id);
+    expect(version?.sourceScanId).toBe(storedScan?.id);
+    expect(event?.sourceScanId).toBe(storedScan?.id);
+  });
+
+  it("rolls back the source scan with failed ingestion so a terminal failure can be recorded afterward", async () => {
+    await testDb.delete(sourceScans);
+    const startedAt = new Date(firstInput.result.startedAt);
+    const finishedAt = new Date(firstInput.result.finishedAt);
+    const invalidRangeJob = softwareJob({
+      sourceJobId: "overflow",
+      canonicalUrl: "https://jobs.example.com/overflow",
+      compensation: {
+        minimum: 100_000_000_000_000,
+        maximum: null,
+        currency: "USD",
+        interval: "year",
+      },
+    });
+
+    await expect(
+      ingestScrapeResultWithSourceScan(testDb, {
+        scanRunId: firstInput.scanRunId,
+        source: firstInput.source,
+        result: { ...firstInput.result, jobs: [softwareJob(), invalidRangeJob] },
+        observedAt: firstInput.observedAt,
+        sourceScan: {
+          adapterType: firstInput.source.adapterType,
+          startedAt,
+          finishedAt,
+          durationMs: finishedAt.getTime() - startedAt.getTime(),
+          observedCount: 2,
+          complete: true,
+          status: "healthy",
+          diagnostics: [],
+        },
+      }),
+    ).rejects.toThrow();
+
+    expect(await testDb.select().from(sourceScans)).toHaveLength(0);
+    expect(await testDb.select().from(jobs)).toHaveLength(0);
+    await recordSourceScan(testDb, {
+      scanRunId: firstInput.scanRunId,
+      sourceId: firstInput.source.id,
+      adapterType: firstInput.source.adapterType,
+      startedAt,
+      finishedAt,
+      durationMs: finishedAt.getTime() - startedAt.getTime(),
+      observedCount: 2,
+      complete: false,
+      status: "warning",
+      diagnostics: [{ category: "unexpected_error", message: "Ingestion failed" }],
+    });
+    expect(await testDb.select().from(sourceScans)).toEqual([
+      expect.objectContaining({ complete: false, status: "warning", observedCount: 2 }),
+    ]);
+  });
+
   it("creates one job, version, and discovered event", async () => {
     const summary = await ingestScrapeResult(testDb, firstInput);
 

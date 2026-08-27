@@ -25,7 +25,8 @@ import {
   type JobTransaction,
   type NewJobVersion,
 } from "./job-repository";
-import { sources, type Job } from "./schema";
+import type { RecordSourceScanInput } from "./scan-repository";
+import { sourceScans, sources, type Job, type SourceScan } from "./schema";
 
 export type IngestScrapeResultInput = {
   scanRunId: string;
@@ -33,6 +34,13 @@ export type IngestScrapeResultInput = {
   source: SourceWithCompany;
   result: ScrapeResult;
   observedAt: Date;
+};
+
+export type IngestScrapeResultWithSourceScanInput = Omit<
+  IngestScrapeResultInput,
+  "sourceScanId"
+> & {
+  sourceScan: Omit<RecordSourceScanInput, "scanRunId" | "sourceId">;
 };
 
 function currentJobValues(input: IngestScrapeResultInput, job: NormalizedJob) {
@@ -111,144 +119,173 @@ async function addEvent(
   });
 }
 
-export async function ingestScrapeResult(
-  db: Database,
+async function ingestScrapeResultInTransaction(
+  tx: JobTransaction,
   input: IngestScrapeResultInput,
 ): Promise<IngestSummary> {
-  return db.transaction(async (tx) => {
-    const result = ScrapeResultSchema.parse(input.result);
-    if (result.sourceId !== input.source.id) {
-      throw new Error(`scrape result source mismatch: ${result.sourceId}`);
-    }
-    const normalizedJobs = result.jobs.map(normalizeScrapedJob);
-    await lockSourceForJobIngestion(tx, input.source.id);
-    const summary: IngestSummary = {
-      discovered: 0,
-      updated: 0,
-      inactivated: 0,
-      reactivated: 0,
-      newApplyNowJobIds: [],
-      newGoalJobIds: [],
-    };
-    const observedJobIds: string[] = [];
-    let discoveredMatch = false;
+  const result = ScrapeResultSchema.parse(input.result);
+  if (result.sourceId !== input.source.id) {
+    throw new Error(`scrape result source mismatch: ${result.sourceId}`);
+  }
+  const normalizedJobs = result.jobs.map(normalizeScrapedJob);
+  await lockSourceForJobIngestion(tx, input.source.id);
+  const summary: IngestSummary = {
+    discovered: 0,
+    updated: 0,
+    inactivated: 0,
+    reactivated: 0,
+    newApplyNowJobIds: [],
+    newGoalJobIds: [],
+  };
+  const observedJobIds: string[] = [];
+  let discoveredMatch = false;
 
-    for (const normalized of normalizedJobs) {
-      const values = currentJobValues(input, normalized);
-      let pendingPromotion: string | null = null;
-      let stored = await findJobByIdentity(tx, {
+  for (const normalized of normalizedJobs) {
+    const values = currentJobValues(input, normalized);
+    let pendingPromotion: string | null = null;
+    let stored = await findJobByIdentity(tx, {
+      sourceId: input.source.id,
+      sourceJobId: normalized.sourceJobId,
+      canonicalUrl: normalized.canonicalUrl,
+    });
+
+    if (!stored && normalized.sourceJobId) {
+      const fallback = await findFallbackJobByCanonicalUrl(tx, {
         sourceId: input.source.id,
-        sourceJobId: normalized.sourceJobId,
         canonicalUrl: normalized.canonicalUrl,
       });
-
-      if (!stored && normalized.sourceJobId) {
-        const fallback = await findFallbackJobByCanonicalUrl(tx, {
-          sourceId: input.source.id,
-          canonicalUrl: normalized.canonicalUrl,
-        });
-        if (fallback) {
-          stored = fallback;
-          pendingPromotion = normalized.sourceJobId;
-        }
+      if (fallback) {
+        stored = fallback;
+        pendingPromotion = normalized.sourceJobId;
       }
+    }
 
-      if (!stored) {
-        const candidateId = randomUUID();
-        stored = await insertJob(tx, {
-          id: candidateId,
-          ...values,
-          firstSeenAt: input.observedAt,
-          lastSeenAt: input.observedAt,
-          inactiveAt: null,
-          active: true,
-          createdAt: input.observedAt,
-          updatedAt: input.observedAt,
-        });
-        if (stored.id === candidateId) {
-          await insertJobVersion(tx, versionValues(input, stored.id, normalized));
-          const event = await addEvent(tx, input, stored, "discovered");
-          if (event.created) {
-            summary.discovered += 1;
-            if (stored.matchCategory === "apply_now") {
-              summary.newApplyNowJobIds.push(stored.id);
-              discoveredMatch = true;
-            } else if (stored.matchCategory === "goal") {
-              summary.newGoalJobIds.push(stored.id);
-              discoveredMatch = true;
-            }
+    if (!stored) {
+      const candidateId = randomUUID();
+      stored = await insertJob(tx, {
+        id: candidateId,
+        ...values,
+        firstSeenAt: input.observedAt,
+        lastSeenAt: input.observedAt,
+        inactiveAt: null,
+        active: true,
+        createdAt: input.observedAt,
+        updatedAt: input.observedAt,
+      });
+      if (stored.id === candidateId) {
+        await insertJobVersion(tx, versionValues(input, stored.id, normalized));
+        const event = await addEvent(tx, input, stored, "discovered");
+        if (event.created) {
+          summary.discovered += 1;
+          if (stored.matchCategory === "apply_now") {
+            summary.newApplyNowJobIds.push(stored.id);
+            discoveredMatch = true;
+          } else if (stored.matchCategory === "goal") {
+            summary.newGoalJobIds.push(stored.id);
+            discoveredMatch = true;
           }
-          observedJobIds.push(stored.id);
-          continue;
-        }
-      }
-
-      const stateWatermark =
-        stored.inactiveAt && stored.inactiveAt > stored.lastSeenAt
-          ? stored.inactiveAt
-          : stored.lastSeenAt;
-      const contentChanged = stored.contentHash !== normalized.contentHash;
-      if (input.observedAt < stateWatermark) {
-        if (contentChanged) {
-          await insertJobVersion(tx, versionValues(input, stored.id, normalized));
         }
         observedJobIds.push(stored.id);
         continue;
       }
+    }
 
-      if (pendingPromotion) {
-        stored = await promoteFallbackJob(tx, {
-          jobId: stored.id,
-          sourceJobId: pendingPromotion,
-        });
-      }
-      const wasInactive = !stored.active;
-      stored = await updateObservedJob(tx, stored.id, {
-        ...values,
-        lastSeenAt: input.observedAt,
-        inactiveAt: null,
-        active: true,
-        updatedAt: input.observedAt,
-      });
-
+    const stateWatermark =
+      stored.inactiveAt && stored.inactiveAt > stored.lastSeenAt
+        ? stored.inactiveAt
+        : stored.lastSeenAt;
+    const contentChanged = stored.contentHash !== normalized.contentHash;
+    if (input.observedAt < stateWatermark) {
       if (contentChanged) {
         await insertJobVersion(tx, versionValues(input, stored.id, normalized));
-        if ((await addEvent(tx, input, stored, "updated")).created) {
-          summary.updated += 1;
-        }
-      }
-      if (wasInactive && (await addEvent(tx, input, stored, "reactivated")).created) {
-        summary.reactivated += 1;
       }
       observedJobIds.push(stored.id);
+      continue;
     }
 
-    const trustedResult =
-      result.complete && (result.jobs.length > 0 || result.emptyResultConfirmed);
-    if (trustedResult) {
-      const missing = await listActiveUnobservedJobs(tx, {
-        sourceId: input.source.id,
-        observedJobIds,
-        observedAt: input.observedAt,
+    if (pendingPromotion) {
+      stored = await promoteFallbackJob(tx, {
+        jobId: stored.id,
+        sourceJobId: pendingPromotion,
       });
-      for (const job of missing) {
-        await markJobInactive(tx, { jobId: job.id, at: input.observedAt });
-        if ((await addEvent(tx, input, job, "inactivated")).created) {
-          summary.inactivated += 1;
-        }
+    }
+    const wasInactive = !stored.active;
+    stored = await updateObservedJob(tx, stored.id, {
+      ...values,
+      lastSeenAt: input.observedAt,
+      inactiveAt: null,
+      active: true,
+      updatedAt: input.observedAt,
+    });
+
+    if (contentChanged) {
+      await insertJobVersion(tx, versionValues(input, stored.id, normalized));
+      if ((await addEvent(tx, input, stored, "updated")).created) {
+        summary.updated += 1;
       }
     }
-
-    if (discoveredMatch) {
-      await tx
-        .update(sources)
-        .set({
-          lastMatchAt: sql`greatest(coalesce(${sources.lastMatchAt}, ${input.observedAt.toISOString()}::timestamptz), ${input.observedAt.toISOString()}::timestamptz)`,
-          updatedAt: sql`greatest(${sources.updatedAt}, ${input.observedAt.toISOString()}::timestamptz)`,
-        })
-        .where(eq(sources.id, input.source.id));
+    if (wasInactive && (await addEvent(tx, input, stored, "reactivated")).created) {
+      summary.reactivated += 1;
     }
+    observedJobIds.push(stored.id);
+  }
 
-    return IngestSummarySchema.parse(summary);
+  const trustedResult = result.complete && (result.jobs.length > 0 || result.emptyResultConfirmed);
+  if (trustedResult) {
+    const missing = await listActiveUnobservedJobs(tx, {
+      sourceId: input.source.id,
+      observedJobIds,
+      observedAt: input.observedAt,
+    });
+    for (const job of missing) {
+      await markJobInactive(tx, { jobId: job.id, at: input.observedAt });
+      if ((await addEvent(tx, input, job, "inactivated")).created) {
+        summary.inactivated += 1;
+      }
+    }
+  }
+
+  if (discoveredMatch) {
+    await tx
+      .update(sources)
+      .set({
+        lastMatchAt: sql`greatest(coalesce(${sources.lastMatchAt}, ${input.observedAt.toISOString()}::timestamptz), ${input.observedAt.toISOString()}::timestamptz)`,
+        updatedAt: sql`greatest(${sources.updatedAt}, ${input.observedAt.toISOString()}::timestamptz)`,
+      })
+      .where(eq(sources.id, input.source.id));
+  }
+
+  return IngestSummarySchema.parse(summary);
+}
+
+export async function ingestScrapeResult(
+  db: Database,
+  input: IngestScrapeResultInput,
+): Promise<IngestSummary> {
+  return db.transaction((tx) => ingestScrapeResultInTransaction(tx, input));
+}
+
+export async function ingestScrapeResultWithSourceScan(
+  db: Database,
+  input: IngestScrapeResultWithSourceScanInput,
+): Promise<{ sourceScan: SourceScan; summary: IngestSummary }> {
+  return db.transaction(async (tx) => {
+    const [sourceScan] = await tx
+      .insert(sourceScans)
+      .values({
+        ...input.sourceScan,
+        scanRunId: input.scanRunId,
+        sourceId: input.source.id,
+      })
+      .returning();
+    if (!sourceScan) throw new Error(`source scan could not be created: ${input.source.id}`);
+    const summary = await ingestScrapeResultInTransaction(tx, {
+      scanRunId: input.scanRunId,
+      sourceScanId: sourceScan.id,
+      source: input.source,
+      result: input.result,
+      observedAt: input.observedAt,
+    });
+    return { sourceScan, summary };
   });
 }

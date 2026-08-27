@@ -1,8 +1,12 @@
-import { and, eq } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { and, eq, gt, lte } from "drizzle-orm";
 import type { Database } from "./client";
 import {
   scanRuns,
+  jobEvents,
+  notificationOutbox,
   sourceScans,
+  sources,
   type ScanRun,
   type ScanStatus,
   type ScanTrigger,
@@ -10,6 +14,8 @@ import {
   type SourceScan,
   type SourceStatus,
 } from "./schema";
+
+const BROWSER_WORKFLOW_DEADLINE_MS = 20 * 60_000;
 
 export type CreateScanRunInput = {
   idempotencyKey: string;
@@ -110,4 +116,99 @@ export async function completeScanRun(db: Database, input: CompleteScanRunInput)
     .returning();
   if (!completed) throw new Error(`scan run not found: ${input.id}`);
   return completed;
+}
+
+export async function listStaleBrowserRunIds(db: Database, now: Date): Promise<string[]> {
+  const cutoff = new Date(now.getTime() - BROWSER_WORKFLOW_DEADLINE_MS);
+  const rows = await db
+    .select({ id: scanRuns.id })
+    .from(scanRuns)
+    .where(
+      and(
+        eq(scanRuns.runtime, "github_actions"),
+        eq(scanRuns.status, "running"),
+        lte(scanRuns.startedAt, cutoff),
+      ),
+    )
+    .orderBy(scanRuns.startedAt, scanRuns.id);
+  return rows.map(({ id }) => id);
+}
+
+export async function finalizeStaleBrowserRun(
+  db: Database,
+  input: { scanRunId: string; now: Date },
+): Promise<{ finalized: boolean; outboxId: string | null; jobIds: string[] }> {
+  return db.transaction(async (tx) => {
+    const [run] = await tx
+      .select()
+      .from(scanRuns)
+      .where(eq(scanRuns.id, input.scanRunId))
+      .limit(1)
+      .for("update");
+    if (
+      !run ||
+      run.runtime !== "github_actions" ||
+      run.status !== "running" ||
+      run.startedAt.getTime() + BROWSER_WORKFLOW_DEADLINE_MS > input.now.getTime()
+    ) {
+      return { finalized: false, outboxId: null, jobIds: [] };
+    }
+
+    const [liveLease] = await tx
+      .select({ id: sources.id })
+      .from(sources)
+      .where(and(eq(sources.leaseOwner, run.id), gt(sources.leaseExpiresAt, input.now)))
+      .limit(1);
+    if (liveLease) return { finalized: false, outboxId: null, jobIds: [] };
+
+    const discovered = await tx
+      .select({ jobId: jobEvents.jobId })
+      .from(jobEvents)
+      .where(
+        and(
+          eq(jobEvents.scanRunId, run.id),
+          eq(jobEvents.eventType, "discovered"),
+          eq(jobEvents.matchCategory, "apply_now"),
+        ),
+      )
+      .orderBy(jobEvents.jobId);
+    const jobIds = [...new Set(discovered.map(({ jobId }) => jobId))].sort();
+
+    const [completed] = await tx
+      .update(scanRuns)
+      .set({
+        status: "partial",
+        finishedAt: input.now,
+        summary: { ...run.summary, newApplyNowJobIds: jobIds, staleFinalized: true },
+      })
+      .where(and(eq(scanRuns.id, run.id), eq(scanRuns.status, "running")))
+      .returning({ id: scanRuns.id });
+    if (!completed) return { finalized: false, outboxId: null, jobIds: [] };
+
+    if (jobIds.length === 0) return { finalized: true, outboxId: null, jobIds };
+    const digest = createHash("sha256").update(jobIds.join(",")).digest("hex");
+    const idempotencyKey = `immediate:${run.id}:${digest}`;
+    const [outbox] = await tx
+      .insert(notificationOutbox)
+      .values({
+        type: "immediate",
+        idempotencyKey,
+        payload: { scanRunId: run.id, jobIds },
+        nextAttemptAt: input.now,
+        createdAt: input.now,
+        updatedAt: input.now,
+      })
+      .onConflictDoNothing({ target: notificationOutbox.idempotencyKey })
+      .returning({ id: notificationOutbox.id });
+    if (!outbox) {
+      const [existing] = await tx
+        .select({ id: notificationOutbox.id })
+        .from(notificationOutbox)
+        .where(eq(notificationOutbox.idempotencyKey, idempotencyKey))
+        .limit(1);
+      if (!existing) throw new Error(`stale-run outbox could not be reloaded: ${run.id}`);
+      return { finalized: true, outboxId: existing.id, jobIds };
+    }
+    return { finalized: true, outboxId: outbox.id, jobIds };
+  });
 }

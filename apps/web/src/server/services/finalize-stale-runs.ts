@@ -1,56 +1,31 @@
-import type { ScanStatus, SourceRuntime } from "@job-monitor/db";
-
-export type BrowserRunCandidate = {
-  id: string;
-  runtime: SourceRuntime;
-  status: ScanStatus;
-  workflowDeadlineAt: Date;
-  leaseExpiresAt: Date;
-};
-
-export type ReleasedStaleRunBatch = {
-  scanRunId: string;
-  newApplyNowJobIds: string[];
-};
-
 export type StaleRunPorts = {
-  listBrowserRunCandidates(input: { now: Date }): Promise<BrowserRunCandidate[]>;
-  /** Must atomically transition running -> partial and return accumulated IDs only to the winner. */
-  finalizeRunPartial(input: {
+  /** Returns possible stale runs; the database finalizer remains authoritative. */
+  listCandidateRunIds(input: { now: Date }): Promise<string[]>;
+  /**
+   * Atomically rechecks staleness, transitions running -> partial, and stages the
+   * deterministic immediate outbox. Only the transaction winner returns finalized.
+   */
+  finalizeStaleBrowserRun(input: {
     scanRunId: string;
-    status: "partial";
-    finishedAt: Date;
-  }): Promise<{ finalized: boolean; newApplyNowJobIds: string[] }>;
+    now: Date;
+  }): Promise<{ finalized: boolean; outboxId: string | null }>;
 };
 
 export async function finalizeStaleRuns(input: {
   now: Date;
   ports: StaleRunPorts;
-}): Promise<{ releasedBatches: ReleasedStaleRunBatch[] }> {
-  const candidates = await input.ports.listBrowserRunCandidates({ now: input.now });
-  const releasedBatches: ReleasedStaleRunBatch[] = [];
+}): Promise<{ finalizedRunIds: string[]; queuedOutboxIds: string[] }> {
+  const candidateIds = await input.ports.listCandidateRunIds({ now: input.now });
+  const finalizedRunIds: string[] = [];
+  const queuedOutboxIds: string[] = [];
 
-  for (const candidate of candidates) {
-    if (
-      candidate.runtime !== "github_actions" ||
-      candidate.status !== "running" ||
-      candidate.workflowDeadlineAt.getTime() > input.now.getTime() ||
-      candidate.leaseExpiresAt.getTime() > input.now.getTime()
-    ) {
-      continue;
-    }
-    const result = await input.ports.finalizeRunPartial({
-      scanRunId: candidate.id,
-      status: "partial",
-      finishedAt: input.now,
-    });
-    if (result.finalized) {
-      releasedBatches.push({
-        scanRunId: candidate.id,
-        newApplyNowJobIds: [...new Set(result.newApplyNowJobIds)],
-      });
-    }
+  for (const scanRunId of candidateIds) {
+    const result = await input.ports.finalizeStaleBrowserRun({ scanRunId, now: input.now });
+    if (!result.finalized) continue;
+
+    finalizedRunIds.push(scanRunId);
+    if (result.outboxId) queuedOutboxIds.push(result.outboxId);
   }
 
-  return { releasedBatches };
+  return { finalizedRunIds, queuedOutboxIds };
 }

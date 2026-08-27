@@ -46,6 +46,23 @@ function result(sourceId: string, overrides: Partial<ScrapeResult> = {}): Scrape
   };
 }
 
+function scrapedJob(id: string) {
+  return {
+    sourceJobId: id,
+    canonicalUrl: `https://example.com/jobs/${id}`,
+    title: `Software Engineer ${id}`,
+    locations: [],
+    remoteStatus: "unknown" as const,
+    compensation: null,
+    compensationText: null,
+    descriptionHtml: "",
+    descriptionText: "",
+    sourcePostedAt: null,
+    sourceUpdatedAt: null,
+    sourceValidThrough: null,
+  };
+}
+
 function ingestSummary(overrides: Partial<IngestSummary> = {}): IngestSummary {
   return {
     discovered: 0,
@@ -64,6 +81,12 @@ type FakeOptions = {
   ingest?: ScanPorts["ingestResult"];
   recordSourceScan?: ScanPorts["recordSourceScan"];
   updateSourceHealth?: ScanPorts["updateSourceHealth"];
+  createRun?: ScanPorts["createRun"];
+  leaseSources?: ScanPorts["leaseSources"];
+  markSourceAttempted?: ScanPorts["markSourceAttempted"];
+  completeRun?: ScanPorts["completeRun"];
+  now?: () => Date;
+  sleep?: (ms: number) => Promise<void>;
 };
 
 function fakePorts(options: FakeOptions = {}) {
@@ -92,37 +115,50 @@ function fakePorts(options: FakeOptions = {}) {
   ]);
   const ports: ScanPorts = {
     adapters: registry,
-    now: () => new Date(currentMs),
+    now: options.now ?? (() => new Date(currentMs)),
     random: () => 0.5,
     randomId: () => `manual-${++manualSequence}`,
-    sleep: async (ms) => {
-      calls.sleeps.push(ms);
-      currentMs += ms;
-    },
-    createRun: async (input) => {
-      calls.order.push("create-run");
-      calls.runKeys.push(input.idempotencyKey);
-      const created = !createdKeys.has(input.idempotencyKey);
-      createdKeys.add(input.idempotencyKey);
-      return { created, scanRunId: "20000000-0000-4000-8000-000000000001" };
-    },
-    leaseSources: async (input) => {
-      calls.order.push("lease-sources");
-      calls.leases.push(input);
-      const available = options.sources ?? [source(SOURCE_IDS[0])];
-      return input.requestedSourceId
-        ? available.filter(({ id }) => id === input.requestedSourceId)
-        : available;
-    },
-    markSourceAttempted: async ({ sourceId }) => {
-      calls.attempts.push(sourceId);
-    },
-    ingestResult:
-      options.ingest ??
-      (async ({ result: scrapeResult }) => {
-        calls.ingested.push(scrapeResult);
-        return ingestSummary();
+    sleep:
+      options.sleep ??
+      (async (ms) => {
+        calls.sleeps.push(ms);
+        currentMs += ms;
       }),
+    createRun:
+      options.createRun ??
+      (async (input) => {
+        calls.order.push("create-run");
+        calls.runKeys.push(input.idempotencyKey);
+        const created = !createdKeys.has(input.idempotencyKey);
+        createdKeys.add(input.idempotencyKey);
+        return {
+          created,
+          scanRunId: "20000000-0000-4000-8000-000000000001",
+          status: "running",
+          startedAt: input.startedAt,
+        };
+      }),
+    leaseSources:
+      options.leaseSources ??
+      (async (input) => {
+        calls.order.push("lease-sources");
+        calls.leases.push(input);
+        const available = options.sources ?? [source(SOURCE_IDS[0])];
+        return input.requestedSourceId
+          ? available.filter(({ id }) => id === input.requestedSourceId)
+          : available.slice(0, input.limit);
+      }),
+    markSourceAttempted:
+      options.markSourceAttempted ??
+      (async ({ sourceId }) => {
+        calls.attempts.push(sourceId);
+      }),
+    ingestResult: async (input) => {
+      const summary = options.ingest ? await options.ingest(input) : ingestSummary();
+      calls.ingested.push(input.result);
+      calls.scans.push(input.sourceScan);
+      return summary;
+    },
     recordSourceScan:
       options.recordSourceScan ??
       (async (input) => {
@@ -138,6 +174,7 @@ function fakePorts(options: FakeOptions = {}) {
     },
     completeRun: async (input) => {
       calls.completions.push(input);
+      await options.completeRun?.(input);
     },
   };
   return {
@@ -145,6 +182,9 @@ function fakePorts(options: FakeOptions = {}) {
     calls,
     advance(ms: number) {
       currentMs += ms;
+    },
+    current() {
+      return new Date(currentMs);
     },
   };
 }
@@ -196,6 +236,49 @@ describe("runLightweightScan", () => {
     ]);
   });
 
+  it("terminally fails a stale duplicate scheduled run instead of leaving it running", async () => {
+    const fake = fakePorts({
+      createRun: async () => ({
+        created: false,
+        scanRunId: "20000000-0000-4000-8000-000000000001",
+        status: "running",
+        startedAt: new Date("2026-08-26T12:00:00.000Z"),
+      }),
+    });
+
+    const summary = await runLightweightScan(scheduledInput(fake.ports));
+
+    expect(summary.skipped).toBe(true);
+    expect(fake.calls.completions[0]).toMatchObject({ status: "failed", completedSources: 0 });
+  });
+
+  it("terminally fails the created run and propagates a leasing error", async () => {
+    const fake = fakePorts({
+      leaseSources: async () => {
+        throw new Error("lease query failed");
+      },
+    });
+
+    await expect(runLightweightScan(scheduledInput(fake.ports))).rejects.toThrow(
+      "lease query failed",
+    );
+    expect(fake.calls.completions[0]).toMatchObject({ status: "failed", completedSources: 0 });
+  });
+
+  it("terminally fails the created run when an unexpected queued callback error escapes", async () => {
+    const fake = fakePorts({
+      now: () => {
+        throw new Error("clock failed");
+      },
+    });
+
+    await expect(runLightweightScan(scheduledInput(fake.ports))).rejects.toThrow("clock failed");
+    expect(fake.calls.scans).toHaveLength(1);
+    expect(fake.calls.health).toHaveLength(1);
+    expect(fake.calls.releases).toEqual([SOURCE_IDS[0]]);
+    expect(fake.calls.completions[0]).toMatchObject({ status: "failed", completedSources: 0 });
+  });
+
   it("passes requestedSourceId into leasing so the port leases and runs only that source", async () => {
     const fake = fakePorts({ sources: SOURCE_IDS.slice(0, 2).map((id) => source(id)) });
 
@@ -207,6 +290,7 @@ describe("runLightweightScan", () => {
     });
 
     expect(fake.calls.leases[0]?.requestedSourceId).toBe(SOURCE_IDS[1]);
+    expect(fake.calls.leases[0]?.limit).toBe(100);
     expect(fake.calls.attempts).toEqual([SOURCE_IDS[1]]);
     expect(fake.calls.releases).toEqual([SOURCE_IDS[1]]);
   });
@@ -275,6 +359,49 @@ describe("runLightweightScan", () => {
         .every((scan) => scan.diagnostics[0]?.category === "time_budget_exceeded"),
     ).toBe(true);
     expect(fake.calls.releases).toEqual(SOURCE_IDS);
+    expect(
+      fake.calls.health
+        .slice(1)
+        .every(
+          ({ health }) =>
+            health.status === "healthy" &&
+            health.consecutiveFailures === 0 &&
+            health.consecutiveBudgetFailures === 0,
+        ),
+    ).toBe(true);
+  });
+
+  it("never cost-blocks a source after repeated global deadline queue misses", async () => {
+    const queued = source(SOURCE_IDS[0]);
+    const fake = fakePorts({
+      sources: [queued],
+      markSourceAttempted: async ({ sourceId }) => {
+        fake.calls.attempts.push(sourceId);
+        fake.advance(100);
+      },
+    });
+
+    await runLightweightScan({
+      ...scheduledInput(fake.ports),
+      trigger: "manual",
+      slot: "manual",
+      now: fake.current(),
+      deadlineMs: 100,
+      concurrency: 1,
+    });
+    await runLightweightScan({
+      ...scheduledInput(fake.ports),
+      trigger: "manual",
+      slot: "manual",
+      now: fake.current(),
+      deadlineMs: 100,
+      concurrency: 1,
+    });
+
+    expect(fake.calls.health.map(({ health }) => health)).toEqual([
+      { status: "healthy", consecutiveFailures: 0, consecutiveBudgetFailures: 0 },
+      { status: "healthy", consecutiveFailures: 0, consecutiveBudgetFailures: 0 },
+    ]);
   });
 
   it("makes one bounded-jitter retry for a retryable adapter error", async () => {
@@ -333,6 +460,126 @@ describe("runLightweightScan", () => {
     expect(fake.calls.scans[0]).toMatchObject({ observedCount: 1, complete: false });
   });
 
+  it("keeps the higher-job partial when the retry returns another incomplete result", async () => {
+    let attempts = 0;
+    const fake = fakePorts({
+      scrape: async (input) => {
+        attempts += 1;
+        return result(input.id, {
+          complete: false,
+          emptyResultConfirmed: false,
+          jobs: attempts === 1 ? [scrapedJob("one")] : [scrapedJob("one"), scrapedJob("two")],
+          diagnostics: [
+            {
+              category: attempts === 1 ? "network_timeout" : "pagination_incomplete",
+              message: `attempt ${attempts}`,
+              retryable: attempts === 1,
+            },
+          ],
+        });
+      },
+    });
+
+    await runLightweightScan(scheduledInput(fake.ports));
+
+    expect(attempts).toBe(2);
+    expect(fake.calls.ingested[0]).toMatchObject({ complete: false, jobs: [{}, {}] });
+    expect(fake.calls.ingested[0]?.diagnostics.map(({ category }) => category)).toEqual([
+      "network_timeout",
+      "pagination_incomplete",
+    ]);
+  });
+
+  it("keeps a valid partial when the retry payload is invalid", async () => {
+    let attempts = 0;
+    const fake = fakePorts({
+      scrape: async (input) => {
+        attempts += 1;
+        if (attempts === 2) return { invalid: true } as unknown as ScrapeResult;
+        return result(input.id, {
+          complete: false,
+          emptyResultConfirmed: false,
+          jobs: [scrapedJob("one")],
+          diagnostics: [
+            { category: "network_timeout", message: "partial timeout", retryable: true },
+          ],
+        });
+      },
+    });
+
+    await runLightweightScan(scheduledInput(fake.ports));
+
+    expect(fake.calls.ingested[0]).toMatchObject({ complete: false, jobs: [{}] });
+    expect(fake.calls.ingested[0]?.diagnostics.at(-1)).toMatchObject({
+      category: "payload_invalid",
+      retryable: false,
+    });
+  });
+
+  it("keeps useful partial jobs when a retry returns a nonretryable policy result", async () => {
+    let attempts = 0;
+    const fake = fakePorts({
+      scrape: async (input) => {
+        attempts += 1;
+        if (attempts === 1) {
+          return result(input.id, {
+            complete: false,
+            emptyResultConfirmed: false,
+            jobs: [scrapedJob("one")],
+            diagnostics: [
+              { category: "network_timeout", message: "partial timeout", retryable: true },
+            ],
+          });
+        }
+        return result(input.id, {
+          complete: false,
+          emptyResultConfirmed: false,
+          diagnostics: [
+            { category: "policy_disallowed", message: "policy denied", retryable: true },
+          ],
+        });
+      },
+    });
+
+    await runLightweightScan(scheduledInput(fake.ports));
+
+    expect(fake.calls.ingested[0]).toMatchObject({ complete: false, jobs: [{}] });
+    expect(fake.calls.ingested[0]?.diagnostics.at(-1)).toMatchObject({
+      category: "policy_disallowed",
+      retryable: false,
+    });
+    expect(fake.calls.health[0]?.health.status).toBe("policy_blocked");
+  });
+
+  it("prefers a later trusted complete result over an earlier useful partial", async () => {
+    let attempts = 0;
+    const fake = fakePorts({
+      scrape: async (input) => {
+        attempts += 1;
+        if (attempts === 1) {
+          return result(input.id, {
+            complete: false,
+            emptyResultConfirmed: false,
+            jobs: [scrapedJob("partial")],
+            diagnostics: [
+              { category: "network_timeout", message: "partial timeout", retryable: true },
+            ],
+          });
+        }
+        return result(input.id, { jobs: [scrapedJob("complete")], emptyResultConfirmed: false });
+      },
+    });
+
+    const summary = await runLightweightScan(scheduledInput(fake.ports));
+
+    expect(summary.sourcesSucceeded).toBe(1);
+    expect(fake.calls.ingested[0]).toMatchObject({
+      complete: true,
+      jobs: [{ sourceJobId: "complete" }],
+      diagnostics: [],
+    });
+  });
+
   it("does not begin a retry after the deadline", async () => {
     let attempts = 0;
     const fake = fakePorts({
@@ -367,6 +614,7 @@ describe("runLightweightScan", () => {
 
       expect(attempts).toBe(1);
       expect(fake.calls.health[0]?.health.status).toBe("policy_blocked");
+      expect(fake.calls.ingested[0]?.diagnostics[0]?.retryable).toBe(false);
     },
   );
 
@@ -390,6 +638,7 @@ describe("runLightweightScan", () => {
 
       expect(attempts).toBe(1);
       expect(fake.calls.sleeps).toEqual([]);
+      expect(fake.calls.scans[0]?.diagnostics[0]?.retryable).toBe(false);
     },
   );
 
@@ -416,6 +665,69 @@ describe("runLightweightScan", () => {
     expect(fake.calls.ingested[0]?.complete).toBe(false);
   });
 
+  it("treats a complete zero-job result as incomplete unless emptyResultConfirmed is true", async () => {
+    const fake = fakePorts({
+      scrape: async (input) =>
+        result(input.id, { complete: true, emptyResultConfirmed: false, jobs: [] }),
+    });
+
+    const summary = await runLightweightScan(scheduledInput(fake.ports));
+
+    expect(summary.sourcesFailed).toBe(1);
+    expect(fake.calls.ingested[0]).toMatchObject({
+      complete: false,
+      emptyResultConfirmed: false,
+    });
+    expect(fake.calls.health[0]).not.toHaveProperty("lastSucceededAt");
+  });
+
+  it.each(["zero_result_anomaly", "pagination_incomplete"] as const)(
+    "treats a complete result with %s as incomplete",
+    async (category) => {
+      const fake = fakePorts({
+        scrape: async (input) =>
+          result(input.id, {
+            complete: true,
+            emptyResultConfirmed: true,
+            jobs: category === "pagination_incomplete" ? [scrapedJob("partial")] : [],
+            diagnostics: [{ category, message: "trust broken", retryable: false }],
+          }),
+      });
+
+      await runLightweightScan(scheduledInput(fake.ports));
+
+      expect(fake.calls.ingested[0]).toMatchObject({
+        complete: false,
+        emptyResultConfirmed: false,
+      });
+      expect(fake.calls.health[0]).not.toHaveProperty("lastSucceededAt");
+    },
+  );
+
+  it("allows qualification warnings on an otherwise trusted complete result", async () => {
+    const fake = fakePorts({
+      scrape: async (input) =>
+        result(input.id, {
+          complete: true,
+          emptyResultConfirmed: false,
+          jobs: [scrapedJob("qualified")],
+          diagnostics: [
+            {
+              category: "qualification_parse_warning",
+              message: "qualification groups uncertain",
+              retryable: false,
+            },
+          ],
+        }),
+    });
+
+    const summary = await runLightweightScan(scheduledInput(fake.ports));
+
+    expect(summary.sourcesSucceeded).toBe(1);
+    expect(fake.calls.ingested[0]?.complete).toBe(true);
+    expect(fake.calls.health[0]?.lastSucceededAt).toBeInstanceOf(Date);
+  });
+
   it("does not retry a time-budget result", async () => {
     let attempts = 0;
     const fake = fakePorts({
@@ -434,6 +746,7 @@ describe("runLightweightScan", () => {
 
     expect(attempts).toBe(1);
     expect(fake.calls.health[0]?.health.consecutiveBudgetFailures).toBe(1);
+    expect(fake.calls.ingested[0]?.diagnostics[0]?.retryable).toBe(false);
   });
 
   it("schema-validates a partial result, ingests it without marking source success, and records incomplete", async () => {
@@ -446,10 +759,7 @@ describe("runLightweightScan", () => {
     });
     const fake = fakePorts({
       scrape: async () => partial,
-      ingest: async ({ result: value }) => {
-        fake.calls.ingested.push(value);
-        return ingestSummary();
-      },
+      ingest: async () => ingestSummary(),
     });
 
     const summary = await runLightweightScan(scheduledInput(fake.ports));
@@ -489,6 +799,51 @@ describe("runLightweightScan", () => {
     await runLightweightScan(scheduledInput(fake.ports));
 
     expect(attemptedBeforeAdapter).toBe(true);
+  });
+
+  it("rechecks the deadline after lastAttemptedAt persistence before the first adapter call", async () => {
+    let adapterCalls = 0;
+    const fake = fakePorts({
+      scrape: async (input) => {
+        adapterCalls += 1;
+        return result(input.id);
+      },
+      markSourceAttempted: async ({ sourceId }) => {
+        fake.calls.attempts.push(sourceId);
+        fake.advance(240_000);
+      },
+    });
+
+    await runLightweightScan(scheduledInput(fake.ports));
+
+    expect(adapterCalls).toBe(0);
+    expect(fake.calls.scans[0]?.diagnostics[0]?.category).toBe("time_budget_exceeded");
+    expect(fake.calls.health[0]?.health).toEqual({
+      status: "healthy",
+      consecutiveFailures: 0,
+      consecutiveBudgetFailures: 0,
+    });
+  });
+
+  it("rechecks the deadline after retry sleep before invoking the adapter again", async () => {
+    let adapterCalls = 0;
+    const fake = fakePorts({
+      scrape: async (input) => {
+        adapterCalls += 1;
+        return result(input.id, {
+          complete: false,
+          emptyResultConfirmed: false,
+          diagnostics: [
+            { category: "network_timeout", message: "temporary timeout", retryable: true },
+          ],
+        });
+      },
+    });
+
+    await runLightweightScan({ ...scheduledInput(fake.ports), deadlineMs: 400 });
+
+    expect(adapterCalls).toBe(1);
+    expect(fake.calls.sleeps).toEqual([400]);
   });
 
   it("rejects invalid payloads before ingestion and records a terminal failure", async () => {
@@ -567,6 +922,9 @@ describe("runLightweightScan", () => {
   it("attempts health persistence and lease release when source-scan persistence fails", async () => {
     const health: Parameters<ScanPorts["updateSourceHealth"]>[0][] = [];
     const fake = fakePorts({
+      ingest: async () => {
+        throw new Error("transactional ingestion failed");
+      },
       recordSourceScan: async () => {
         throw new Error("source scan write failed");
       },
