@@ -13,15 +13,29 @@ const scrapedJob = {
   descriptionText: "Build software.",
   sourcePostedAt: null,
   sourceUpdatedAt: null,
+  sourceValidThrough: null,
 };
 
 describe("shared scrape contracts", () => {
   it("rejects a canonical URL that is not HTTPS", () => {
-    expect(() => ScrapedJobSchema.parse({ ...scrapedJob, canonicalUrl: "http://example.com/job" })).toThrow();
+    expect(() =>
+      ScrapedJobSchema.parse({ ...scrapedJob, canonicalUrl: "http://example.com/job" }),
+    ).toThrow();
   });
 
   it("rejects a blank title", () => {
     expect(() => ScrapedJobSchema.parse({ ...scrapedJob, title: "   " })).toThrow();
+  });
+
+  it("preserves a dedicated nullable source expiry timestamp", () => {
+    const parsed = ScrapedJobSchema.parse({
+      ...scrapedJob,
+      sourceUpdatedAt: "2026-08-20T10:00:00.000Z",
+      sourceValidThrough: "2026-09-20T23:59:59.000Z",
+    });
+
+    expect(parsed.sourceUpdatedAt).toBe("2026-08-20T10:00:00.000Z");
+    expect(parsed.sourceValidThrough).toBe("2026-09-20T23:59:59.000Z");
   });
 
   it("rejects an inverted compensation range", () => {

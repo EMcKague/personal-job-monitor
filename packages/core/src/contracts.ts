@@ -39,13 +39,15 @@ export const CompensationSchema = z
   .object({
     minimum: z.number().nonnegative().nullable(),
     maximum: z.number().nonnegative().nullable(),
-    currency: z.string().regex(/^[A-Z]{3}$/).nullable(),
+    currency: z
+      .string()
+      .regex(/^[A-Z]{3}$/)
+      .nullable(),
     interval: z.enum(["hour", "day", "week", "month", "year"]).nullable(),
   })
-  .refine(
-    ({ minimum, maximum }) => minimum === null || maximum === null || minimum <= maximum,
-    { message: "compensation minimum must not exceed maximum" },
-  );
+  .refine(({ minimum, maximum }) => minimum === null || maximum === null || minimum <= maximum, {
+    message: "compensation minimum must not exceed maximum",
+  });
 
 export const ScrapedJobSchema = z.object({
   sourceJobId: z.string().min(1).nullable(),
@@ -59,6 +61,7 @@ export const ScrapedJobSchema = z.object({
   descriptionText: z.string(),
   sourcePostedAt: z.iso.datetime().nullable(),
   sourceUpdatedAt: z.iso.datetime().nullable(),
+  sourceValidThrough: z.iso.datetime().nullable(),
 });
 
 export const SourceConfigSchema = z.object({

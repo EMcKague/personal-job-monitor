@@ -83,6 +83,7 @@ describe("Lever adapter", () => {
           compensationText: "$140,000-$180,000 per year",
           sourcePostedAt: null,
           sourceUpdatedAt: null,
+          sourceValidThrough: null,
         },
         {
           sourceJobId: "lever-1002",

@@ -62,6 +62,7 @@ function currentJobValues(input: IngestScrapeResultInput, job: NormalizedJob) {
     contentHash: job.contentHash,
     sourcePostedAt: job.sourcePostedAt ? new Date(job.sourcePostedAt) : null,
     sourceUpdatedAt: job.sourceUpdatedAt ? new Date(job.sourceUpdatedAt) : null,
+    sourceValidThrough: job.sourceValidThrough ? new Date(job.sourceValidThrough) : null,
   };
 }
 
@@ -87,6 +88,9 @@ function versionValues(
     qualificationConfidence: normalized.qualificationConfidence,
     sourcePostedAt: normalized.sourcePostedAt ? new Date(normalized.sourcePostedAt) : null,
     sourceUpdatedAt: normalized.sourceUpdatedAt ? new Date(normalized.sourceUpdatedAt) : null,
+    sourceValidThrough: normalized.sourceValidThrough
+      ? new Date(normalized.sourceValidThrough)
+      : null,
     observedAt: input.observedAt,
   };
 }

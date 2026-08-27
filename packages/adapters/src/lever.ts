@@ -146,6 +146,7 @@ function mapJob(value: unknown): ScrapedJob {
       .join("\n\n"),
     sourcePostedAt: null,
     sourceUpdatedAt: null,
+    sourceValidThrough: null,
   };
 }
 

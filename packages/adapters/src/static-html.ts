@@ -74,11 +74,7 @@ function identifier(value: unknown): string | null {
   const direct = text(value);
   if (direct !== null) return direct;
   if (!isRecord(value)) return null;
-  for (const key of ["value", "@id", "name", "propertyID"]) {
-    const result = text(value[key]);
-    if (result !== null) return result;
-  }
-  return null;
+  return text(value.value);
 }
 
 function typeIncludesJobPosting(value: unknown): boolean {
@@ -124,10 +120,10 @@ function compensationInterval(value: unknown): Compensation["interval"] {
       ?.toLowerCase()
       .replace(/^per\s+/, "") ?? "";
   if (/^(?:1\s*)?hour(?:ly)?$/.test(unit)) return "hour";
-  if (/^(?:1\s*)?day|daily$/.test(unit)) return "day";
-  if (/^(?:1\s*)?week|weekly$/.test(unit)) return "week";
-  if (/^(?:1\s*)?month|monthly$/.test(unit)) return "month";
-  if (/^(?:1\s*)?year|annual(?:ly)?$/.test(unit)) return "year";
+  if (/^(?:(?:1\s*)?day|daily)$/.test(unit)) return "day";
+  if (/^(?:(?:1\s*)?week|weekly)$/.test(unit)) return "week";
+  if (/^(?:(?:1\s*)?month|monthly)$/.test(unit)) return "month";
+  if (/^(?:(?:1\s*)?year|annual(?:ly)?)$/.test(unit)) return "year";
   return null;
 }
 
@@ -193,9 +189,8 @@ function mapJsonLdJob(value: Record<string, unknown>, baseUrl: string): ScrapedJ
     descriptionHtml: mappedDescription.html,
     descriptionText: mappedDescription.plain,
     sourcePostedAt: timestamp(value.datePosted),
-    // The shared contract has two source timestamps; preserve Schema.org's second timestamp rather
-    // than inventing an update date that the page did not provide.
-    sourceUpdatedAt: timestamp(value.validThrough),
+    sourceUpdatedAt: null,
+    sourceValidThrough: timestamp(value.validThrough),
   });
 }
 
@@ -238,8 +233,12 @@ function validateSelectorSyntax($: CheerioAPI, config: StaticHtmlConfig): void {
 }
 
 function deduplicate(jobs: ScrapedJob[]): ScrapedJob[] {
+  const stableUrls = new Set(
+    jobs.filter(({ sourceJobId }) => sourceJobId !== null).map(({ canonicalUrl }) => canonicalUrl),
+  );
   const seen = new Set<string>();
   return jobs.filter((job) => {
+    if (job.sourceJobId === null && stableUrls.has(job.canonicalUrl)) return false;
     const key = job.sourceJobId === null ? `url:${job.canonicalUrl}` : `id:${job.sourceJobId}`;
     if (seen.has(key)) return false;
     seen.add(key);
@@ -307,6 +306,7 @@ function parseSelectors(
           descriptionText: htmlToPlainText(descriptionHtml),
           sourcePostedAt: null,
           sourceUpdatedAt: null,
+          sourceValidThrough: null,
         }),
       );
     } catch {
@@ -454,8 +454,10 @@ export function createStaticHtmlAdapter(fetch: SafeFetch): SourceAdapter {
       const visited = new Set<string>();
       let currentUrl: string | null = source.url;
       let incompleteDiagnostic: Diagnostic | null = null;
+      let specificDiagnostic: Diagnostic | null = null;
       let allAuthoritative = true;
       let finalEmptyConfirmed = false;
+      let parsedPages = 0;
 
       for (let page = 0; currentUrl !== null && page < PAGE_LIMIT; page += 1) {
         const currentIdentity = pageIdentity(currentUrl);
@@ -539,28 +541,47 @@ export function createStaticHtmlAdapter(fetch: SafeFetch): SourceAdapter {
             ...(config === undefined ? {} : { config }),
           });
         } catch {
-          return scrapeResult(source, startedAt, {
-            complete: false,
-            emptyResultConfirmed: false,
-            jobs: deduplicate(jobs),
-            diagnostics: [
-              diagnostic(
-                "payload_invalid",
-                "The static careers page configuration or payload is invalid.",
-                false,
-              ),
-            ],
-          });
+          const payloadDiagnostic = diagnostic(
+            "payload_invalid",
+            "The static careers page configuration or payload is invalid.",
+            false,
+          );
+          if (page === 0) {
+            return scrapeResult(source, startedAt, {
+              complete: false,
+              emptyResultConfirmed: false,
+              jobs: [],
+              diagnostics: [payloadDiagnostic],
+            });
+          }
+          incompleteDiagnostic = diagnostic(
+            "pagination_incomplete",
+            "A later static page could not be parsed.",
+            false,
+          );
+          specificDiagnostic = payloadDiagnostic;
+          break;
         }
+        parsedPages += 1;
         jobs.push(...parsed.jobs);
         allAuthoritative &&= parsed.authoritative;
         finalEmptyConfirmed = parsed.emptyConfirmed;
         if (parsed.malformed) {
-          incompleteDiagnostic ??= diagnostic(
+          const markupDiagnostic = diagnostic(
             "markup_changed",
             "Some structured job markup was invalid.",
             false,
           );
+          if (page === 0) {
+            incompleteDiagnostic ??= markupDiagnostic;
+          } else {
+            incompleteDiagnostic = diagnostic(
+              "pagination_incomplete",
+              "A later static page contained invalid job markup.",
+              false,
+            );
+            specificDiagnostic = markupDiagnostic;
+          }
         }
 
         currentUrl = parsed.nextPageUrl;
@@ -584,18 +605,31 @@ export function createStaticHtmlAdapter(fetch: SafeFetch): SourceAdapter {
 
       const uniqueJobs = deduplicate(jobs);
       if (incompleteDiagnostic === null && !allAuthoritative) {
-        incompleteDiagnostic = diagnostic(
+        const markupDiagnostic = diagnostic(
           "markup_changed",
           "No authoritative static job data was found.",
           false,
         );
+        if (parsedPages > 1) {
+          incompleteDiagnostic = diagnostic(
+            "pagination_incomplete",
+            "A later static page did not contain authoritative job data.",
+            false,
+          );
+          specificDiagnostic = markupDiagnostic;
+        } else {
+          incompleteDiagnostic = markupDiagnostic;
+        }
       }
       return scrapeResult(source, startedAt, {
         complete: incompleteDiagnostic === null,
         emptyResultConfirmed:
           incompleteDiagnostic === null && uniqueJobs.length === 0 && finalEmptyConfirmed,
         jobs: uniqueJobs,
-        diagnostics: incompleteDiagnostic === null ? [] : [incompleteDiagnostic],
+        diagnostics:
+          incompleteDiagnostic === null
+            ? []
+            : [incompleteDiagnostic, ...(specificDiagnostic === null ? [] : [specificDiagnostic])],
       });
     },
   };

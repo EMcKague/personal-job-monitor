@@ -87,6 +87,7 @@ describe("Greenhouse adapter", () => {
             "<h2>Minimum Qualifications</h2><ul><li>TypeScript &amp; Node.js</li></ul><h2>Nice to Haves</h2><ul><li>Postgres</li></ul>",
           sourcePostedAt: null,
           sourceUpdatedAt: "2026-08-25T23:30:00.000Z",
+          sourceValidThrough: null,
         },
       ],
     });

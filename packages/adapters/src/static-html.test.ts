@@ -77,7 +77,8 @@ describe("static HTML parser", () => {
           compensation: { minimum: 120000, maximum: 160000, currency: "USD", interval: "year" },
           compensationText: null,
           sourcePostedAt: "2026-08-20T00:00:00.000Z",
-          sourceUpdatedAt: "2026-09-20T23:59:59.000Z",
+          sourceUpdatedAt: null,
+          sourceValidThrough: "2026-09-20T23:59:59.000Z",
         },
         {
           sourceJobId: "job-124",
@@ -98,6 +99,67 @@ describe("static HTML parser", () => {
 
     expect(parsed.jobs).toHaveLength(1);
     expect(parsed.jobs[0]).toMatchObject({ title: "Canonical title", sourceJobId: "same" });
+  });
+
+  it("does not turn PropertyValue labels into a stable source job ID", () => {
+    const html = `<script type="application/ld+json">{
+      "@type":"JobPosting",
+      "identifier":{"name":"Job ID","propertyID":"Acme requisition"},
+      "title":"Software Engineer",
+      "url":"/jobs/unlabeled"
+    }</script>`;
+
+    expect(parseStaticHtml({ html, baseUrl: source.url }).jobs[0]?.sourceJobId).toBeNull();
+  });
+
+  it("deduplicates fallback and stable identities by URL while preserving distinct stable IDs", () => {
+    const posting = (identifier: string | null, title: string) =>
+      `{"@type":"JobPosting",${identifier === null ? "" : `"identifier":"${identifier}",`}"title":"${title}","url":"/jobs/shared"}`;
+
+    const fallbackFirst = parseStaticHtml({
+      html: `<script type="application/ld+json">[${posting(null, "Fallback")},${posting("stable", "Stable")}]</script>`,
+      baseUrl: source.url,
+    });
+    const stableFirst = parseStaticHtml({
+      html: `<script type="application/ld+json">[${posting("stable", "Stable")},${posting(null, "Fallback")}]</script>`,
+      baseUrl: source.url,
+    });
+    const distinctStable = parseStaticHtml({
+      html: `<script type="application/ld+json">[${posting("stable-a", "Stable A")},${posting("stable-b", "Stable B")}]</script>`,
+      baseUrl: source.url,
+    });
+
+    expect(fallbackFirst.jobs.map(({ sourceJobId }) => sourceJobId)).toEqual(["stable"]);
+    expect(stableFirst.jobs.map(({ sourceJobId }) => sourceJobId)).toEqual(["stable"]);
+    expect(distinctStable.jobs.map(({ sourceJobId }) => sourceJobId)).toEqual([
+      "stable-a",
+      "stable-b",
+    ]);
+  });
+
+  it("matches only complete structured compensation interval units", () => {
+    const units = [
+      ["daylight", null],
+      ["weekend", null],
+      ["yearbook", null],
+      ["HOUR", "hour"],
+      ["daily", "day"],
+      ["1 WEEK", "week"],
+      ["MONTHLY", "month"],
+      ["ANNUALLY", "year"],
+    ] as const;
+    const html = `<script type="application/ld+json">[${units
+      .map(
+        ([unit], index) =>
+          `{"@type":"JobPosting","identifier":"unit-${index}","title":"Engineer ${index}","url":"/jobs/unit-${index}","baseSalary":{"currency":"USD","value":{"value":100,"unitText":"${unit}"}}}`,
+      )
+      .join(",")}]</script>`;
+
+    expect(
+      parseStaticHtml({ html, baseUrl: source.url }).jobs.map(
+        ({ compensation: value }) => value?.interval ?? null,
+      ),
+    ).toEqual(units.map(([, expected]) => expected));
   });
 
   it("keeps valid jobs but fails closed when another JSON-LD entry is malformed", () => {
@@ -268,6 +330,33 @@ describe("static HTML adapter pagination", () => {
       jobs: [{ title: "Engineer" }],
       diagnostics: [{ category: "pagination_incomplete", retryable: true }],
     });
+  });
+
+  it("marks a later-page body read failure as pagination incomplete and preserves earlier jobs", async () => {
+    const first = `<article class="opening"><h2 class="title">Engineer</h2><a class="apply" href="/jobs/1"></a></article><a class="next" href="/page-2"></a>`;
+    const broken = response("", "https://careers.example.com/page-2");
+    Object.defineProperty(broken, "text", {
+      value: async () => {
+        throw new Error("body stream failed");
+      },
+    });
+    const result = await createStaticHtmlAdapter(
+      memoryFetch({ [source.url]: first, "https://careers.example.com/page-2": broken }).fetch,
+    ).scrape({ ...source, adapterConfig: selectors });
+
+    expect(result.jobs.map(({ title }) => title)).toEqual(["Engineer"]);
+    expect(result.diagnostics.map(({ category }) => category)).toContain("pagination_incomplete");
+  });
+
+  it("marks malformed later-page markup as pagination incomplete and preserves earlier jobs", async () => {
+    const first = `<article class="opening"><h2 class="title">Engineer</h2><a class="apply" href="/jobs/1"></a></article><a class="next" href="/page-2"></a>`;
+    const malformed = `<script type="application/ld+json">{"@type":"JobPosting",}</script>`;
+    const result = await createStaticHtmlAdapter(
+      memoryFetch({ [source.url]: first, "https://careers.example.com/page-2": malformed }).fetch,
+    ).scrape({ ...source, adapterConfig: selectors });
+
+    expect(result.jobs.map(({ title }) => title)).toEqual(["Engineer"]);
+    expect(result.diagnostics.map(({ category }) => category)).toContain("pagination_incomplete");
   });
 
   it("stops after 25 pages and marks a remaining next link incomplete", async () => {

@@ -194,6 +194,7 @@ function mapJob(value: unknown): ScrapedJob {
     descriptionText: descriptionPlain.trim() || htmlToPlainText(descriptionHtml),
     sourcePostedAt: isoTimestamp(postedAt),
     sourceUpdatedAt: null,
+    sourceValidThrough: null,
   };
 }
 

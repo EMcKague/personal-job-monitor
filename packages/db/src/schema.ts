@@ -213,6 +213,7 @@ export const jobs = pgTable(
     contentHash: text("content_hash").notNull(),
     sourcePostedAt: timestamp("source_posted_at", { withTimezone: true }),
     sourceUpdatedAt: timestamp("source_updated_at", { withTimezone: true }),
+    sourceValidThrough: timestamp("source_valid_through", { withTimezone: true }),
     firstSeenAt: timestamp("first_seen_at", { withTimezone: true }).notNull().defaultNow(),
     lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
     inactiveAt: timestamp("inactive_at", { withTimezone: true }),
@@ -269,6 +270,7 @@ export const jobVersions = pgTable(
     qualificationConfidence: qualificationConfidence("qualification_confidence"),
     sourcePostedAt: timestamp("source_posted_at", { withTimezone: true }),
     sourceUpdatedAt: timestamp("source_updated_at", { withTimezone: true }),
+    sourceValidThrough: timestamp("source_valid_through", { withTimezone: true }),
     observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
   },
   (table) => [

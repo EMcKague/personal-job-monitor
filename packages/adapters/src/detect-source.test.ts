@@ -45,6 +45,32 @@ describe("source detection", () => {
     });
   });
 
+  it.each(["CAPTCHA Engineer", "Forbidden Planet Web Developer"])(
+    "does not treat a legitimate job title as blocking evidence: %s",
+    async (title) => {
+      const html = `<h1>${title}</h1><script type="application/ld+json">{"@type":"JobPosting","identifier":"legit","title":"${title}","url":"/jobs/legit"}</script>`;
+      const result = await detectSource({
+        url: "https://careers.example.com/jobs",
+        fetch: htmlFetch(html),
+      });
+
+      expect(result).toMatchObject({ adapterType: "static-html", diagnostics: [] });
+    },
+  );
+
+  it("detects provider challenge markup without relying on arbitrary page prose", async () => {
+    const result = await detectSource({
+      url: "https://careers.example.com/jobs",
+      fetch: htmlFetch('<main><div class="g-recaptcha" data-sitekey="fixture"></div></main>'),
+    });
+
+    expect(result).toMatchObject({
+      adapterType: "unsupported",
+      confidence: "high",
+      diagnostics: [{ category: "captcha_detected" }],
+    });
+  });
+
   it("does not classify lookalike or credential-bearing ATS hosts as official", async () => {
     for (const url of [
       "https://jobs.lever.co.attacker.example/acme",

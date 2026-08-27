@@ -66,6 +66,7 @@ function mapJob(value: unknown): ScrapedJob {
     descriptionText: htmlToPlainText(descriptionHtml),
     sourcePostedAt: null,
     sourceUpdatedAt: isoTimestamp(requiredString(value, "updated_at")),
+    sourceValidThrough: null,
   };
 }
 

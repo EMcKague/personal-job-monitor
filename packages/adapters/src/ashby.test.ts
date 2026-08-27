@@ -85,6 +85,7 @@ describe("Ashby adapter", () => {
           compensationText: "$150K-$190K",
           sourcePostedAt: "2026-08-24T21:15:00.000Z",
           sourceUpdatedAt: null,
+          sourceValidThrough: null,
         },
         {
           sourceJobId: "architecture-lead-42",

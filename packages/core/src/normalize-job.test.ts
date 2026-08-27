@@ -22,6 +22,7 @@ const scrapedJob: ScrapedJob = {
   descriptionText: "untrusted source text",
   sourcePostedAt: null,
   sourceUpdatedAt: null,
+  sourceValidThrough: "2026-09-20T23:59:59.000Z",
 };
 
 describe("normalizeScrapedJob", () => {
@@ -39,11 +40,14 @@ describe("normalizeScrapedJob", () => {
       minimumRequirements: ["TypeScript"],
       preferredQualifications: ["Postgres"],
       qualificationConfidence: "high",
+      sourceValidThrough: "2026-09-20T23:59:59.000Z",
     });
     expect(normalized.descriptionHtml).toBe(
       '<p>Build <strong>useful</strong> software.</p><a>Unsafe link</a><a>Relative link</a><a href="https://example.com/apply">Apply now</a><h2>Minimum Qualifications</h2><ul><li>TypeScript</li></ul><h2>Preferred Qualifications</h2><ul><li>Postgres</li></ul>',
     );
-    expect(normalized.descriptionHtml).not.toMatch(/<script|onclick|onmouseover|<div|href="http:\/\//i);
+    expect(normalized.descriptionHtml).not.toMatch(
+      /<script|onclick|onmouseover|<div|href="http:\/\//i,
+    );
   });
 
   it("produces the same SHA-256 hash for identical normalized content", () => {
@@ -52,6 +56,7 @@ describe("normalizeScrapedJob", () => {
       ...scrapedJob,
       title: "Software Engineer",
       canonicalUrl: "https://careers.example.com/jobs/9?gh_src=other&job_id=9&utm_medium=email",
+      sourceValidThrough: "2026-10-01T23:59:59.000Z",
     });
 
     expect(first.contentHash).toMatch(/^[a-f0-9]{64}$/);

@@ -42,6 +42,7 @@ export type ObservedJobPatch = Partial<
     | "contentHash"
     | "sourcePostedAt"
     | "sourceUpdatedAt"
+    | "sourceValidThrough"
     | "lastSeenAt"
     | "inactiveAt"
     | "active"

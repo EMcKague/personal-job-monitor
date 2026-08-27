@@ -41,6 +41,7 @@ function softwareJob(overrides: Partial<ScrapedJob> = {}): ScrapedJob {
     descriptionText: "adapter text is replaced by normalized HTML text",
     sourcePostedAt: "2026-08-25T10:00:00.000Z",
     sourceUpdatedAt: null,
+    sourceValidThrough: null,
     ...overrides,
   };
 }
@@ -174,6 +175,35 @@ describe("transactional scrape-result ingestion", () => {
 
     const [source] = await testDb.select().from(sources);
     expect(source?.lastMatchAt).toEqual(observedAt);
+  });
+
+  it("stores source expiry separately from source update time in current and historical rows", async () => {
+    const sourceUpdatedAt = "2026-08-25T11:00:00.000Z";
+    const sourceValidThrough = "2026-09-25T23:59:59.000Z";
+    const input = await createInput(
+      firstInput.source,
+      softwareJob({ sourceUpdatedAt, sourceValidThrough }),
+    );
+
+    await ingestScrapeResult(testDb, input);
+
+    const [current] = await testDb
+      .select({
+        sourceUpdatedAt: jobs.sourceUpdatedAt,
+        sourceValidThrough: jobs.sourceValidThrough,
+      })
+      .from(jobs);
+    const [version] = await testDb
+      .select({
+        sourceUpdatedAt: jobVersions.sourceUpdatedAt,
+        sourceValidThrough: jobVersions.sourceValidThrough,
+      })
+      .from(jobVersions);
+    expect(current).toEqual({
+      sourceUpdatedAt: new Date(sourceUpdatedAt),
+      sourceValidThrough: new Date(sourceValidThrough),
+    });
+    expect(version).toEqual(current);
   });
 
   it("is idempotent for an identical repeated observation", async () => {

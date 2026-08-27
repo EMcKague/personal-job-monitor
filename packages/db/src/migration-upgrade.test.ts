@@ -49,6 +49,20 @@ const historicalThreeEntryJournal = {
   ],
 };
 
+const historicalFourEntryJournal = {
+  ...historicalThreeEntryJournal,
+  entries: [
+    ...historicalThreeEntryJournal.entries,
+    {
+      idx: 3,
+      version: "7",
+      when: 1787782449839,
+      tag: "0003_job_identity_applicable_keys",
+      breakpoints: true,
+    },
+  ],
+};
+
 const currentMigrationsFolder = fileURLToPath(new URL("../drizzle", import.meta.url));
 const historical3d567baFixtureFolder = fileURLToPath(
   new URL("../test-fixtures/3d567ba", import.meta.url),
@@ -133,18 +147,19 @@ async function createHistoricalDatabase(): Promise<Database> {
   return upgradeDb;
 }
 
-async function createCurrentThreeEntryDatabase(): Promise<Database> {
+async function createCurrentFourEntryDatabase(): Promise<Database> {
   upgradeDatabaseName = `job_monitor_upgrade_${randomUUID().replaceAll("-", "")}`;
   adminDb = createDatabase(urlForDatabase("postgres"));
   await adminDb.$client.unsafe(`CREATE DATABASE "${upgradeDatabaseName}"`);
 
-  const folder = await mkdtemp(join(tmpdir(), "job-monitor-three-entry-migrations-"));
+  const folder = await mkdtemp(join(tmpdir(), "job-monitor-four-entry-migrations-"));
   historicalMigrationsFolders.push(folder);
   await mkdir(join(folder, "meta"));
   for (const migration of [
     "0000_initial.sql",
     "0001_source_url_normalization.sql",
     "0002_source_url_compatibility_repair.sql",
+    "0003_job_identity_applicable_keys.sql",
   ]) {
     await writeFile(
       join(folder, migration),
@@ -153,7 +168,7 @@ async function createCurrentThreeEntryDatabase(): Promise<Database> {
   }
   await writeFile(
     join(folder, "meta", "_journal.json"),
-    `${JSON.stringify(historicalThreeEntryJournal, null, 2)}\n`,
+    `${JSON.stringify(historicalFourEntryJournal, null, 2)}\n`,
   );
 
   upgradeDb = createDatabase(urlForDatabase(upgradeDatabaseName));
@@ -206,8 +221,8 @@ afterEach(async () => {
 });
 
 describe("database migration upgrades", () => {
-  it("upgrades the exact three-entry state to applicable job identity indexes", async () => {
-    const db = await createCurrentThreeEntryDatabase();
+  it("upgrades the exact four-entry state with distinct source expiry columns", async () => {
+    const db = await createCurrentFourEntryDatabase();
     const [company] = await db
       .insert(companies)
       .values({ name: "Identity migration", kind: "standard" })
@@ -226,15 +241,27 @@ describe("database migration upgrades", () => {
       })
       .returning();
     if (!source) throw new Error("identity migration source was not created");
-    await db.insert(jobs).values({
-      sourceId: source.id,
-      companyId: company.id,
-      sourceJobId: "stable-a",
-      canonicalUrl: "https://jobs.example.com/shared",
-      title: "Software Engineer",
-      matchCategory: "apply_now",
-      contentHash: "stable-a-hash",
-    });
+    await db.$client`
+      insert into jobs (
+        source_id, company_id, source_job_id, canonical_url, title, match_category, content_hash
+      ) values (
+        ${source.id}, ${company.id}, 'stable-a', 'https://jobs.example.com/shared',
+        'Software Engineer', 'apply_now', 'stable-a-hash'
+      )
+    `;
+
+    const [before] = await db.$client<{ migration_count: number; valid_through_columns: number }[]>`
+      select
+        (select count(*)::integer from drizzle.__drizzle_migrations) as migration_count,
+        (
+          select count(*)::integer
+          from information_schema.columns
+          where table_schema = 'public'
+            and table_name in ('jobs', 'job_versions')
+            and column_name = 'source_valid_through'
+        ) as valid_through_columns
+    `;
+    expect(before).toEqual({ migration_count: 4, valid_through_columns: 0 });
 
     await applyDatabaseMigrations(db, currentMigrationsFolder);
 
@@ -269,25 +296,38 @@ describe("database migration upgrades", () => {
     ).rejects.toThrow();
 
     const [state] = await db.$client<
-      { job_count: number; migration_count: number; predicate: string }[]
+      {
+        job_count: number;
+        migration_count: number;
+        predicate: string;
+        valid_through_columns: number;
+      }[]
     >`
       select
         (select count(*)::integer from jobs) as job_count,
         (select count(*)::integer from drizzle.__drizzle_migrations) as migration_count,
+        (
+          select count(*)::integer
+          from information_schema.columns
+          where table_schema = 'public'
+            and table_name in ('jobs', 'job_versions')
+            and column_name = 'source_valid_through'
+        ) as valid_through_columns,
         pg_get_expr(index.indpred, index.indrelid) as predicate
       from pg_index as index
       join pg_class as relation on relation.oid = index.indexrelid
       where relation.relname = 'jobs_source_canonical_url_uidx'
     `;
     expect(state?.job_count).toBe(3);
-    expect(state?.migration_count).toBe(4);
+    expect(state?.migration_count).toBe(5);
+    expect(state?.valid_through_columns).toBe(2);
     expect(state?.predicate).toMatch(/source_job_id IS NULL/i);
 
     await applyDatabaseMigrations(db, currentMigrationsFolder);
     const [{ migration_count: reappliedMigrationCount }] = await db.$client<
       { migration_count: number }[]
     >`select count(*)::integer as migration_count from drizzle.__drizzle_migrations`;
-    expect(reappliedMigrationCount).toBe(4);
+    expect(reappliedMigrationCount).toBe(5);
   });
 
   it("upgrades every representative 426d397 URL into a fixed point of the database normalizer", async () => {
@@ -404,7 +444,7 @@ describe("database migration upgrades", () => {
     expect(upgradedState).toEqual({
       function_name: "normalize_source_url(text)",
       legacy_constraint: false,
-      migration_count: 4,
+      migration_count: 5,
       trigger_exists: true,
     });
 
@@ -427,7 +467,7 @@ describe("database migration upgrades", () => {
     const [{ migration_count: reappliedMigrationCount }] = await db.$client<
       { migration_count: number }[]
     >`select count(*)::integer as migration_count from drizzle.__drizzle_migrations`;
-    expect(reappliedMigrationCount).toBe(4);
+    expect(reappliedMigrationCount).toBe(5);
   });
 
   it("aborts without changing rows when legacy source URLs collide after normalization", async () => {
@@ -501,7 +541,7 @@ describe("database migration upgrades", () => {
       select
         (select count(*)::integer from drizzle.__drizzle_migrations) as migration_count
     `;
-    expect(upgradedState?.migration_count).toBe(4);
+    expect(upgradedState?.migration_count).toBe(5);
 
     const upgradedRows = await db.$client<{ label: string; normalized_url: string; url: string }[]>`
       select name as label, url, normalize_source_url(url) as normalized_url
@@ -522,7 +562,7 @@ describe("database migration upgrades", () => {
     const [{ migration_count: reappliedMigrationCount }] = await db.$client<
       { migration_count: number }[]
     >`select count(*)::integer as migration_count from drizzle.__drizzle_migrations`;
-    expect(reappliedMigrationCount).toBe(4);
+    expect(reappliedMigrationCount).toBe(5);
   });
 
   it("rolls back a 3d567ba repair collision without changing its journal, function, or rows", async () => {
