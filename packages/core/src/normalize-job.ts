@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import * as cheerio from "cheerio";
 import sanitizeHtml from "sanitize-html";
-import { CompensationSchema, type Compensation, type QualificationConfidence, type ScrapedJob } from "./contracts";
+import {
+  CompensationSchema,
+  type Compensation,
+  type QualificationConfidence,
+  type ScrapedJob,
+} from "./contracts";
 import { extractQualifications } from "./qualifications";
 
 export type NormalizedJob = ScrapedJob & {
@@ -14,7 +19,22 @@ export type NormalizedJob = ScrapedJob & {
   contentHash: string;
 };
 
-const ALLOWED_TAGS = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "strong", "em", "a", "br"];
+const ALLOWED_TAGS = [
+  "p",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "ul",
+  "ol",
+  "li",
+  "strong",
+  "em",
+  "a",
+  "br",
+];
 const BLOCK_TAGS = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li"]);
 
 function normalizeText(value: string): string {
@@ -23,19 +43,23 @@ function normalizeText(value: string): string {
 
 function normalizeHtmlWhitespace(html: string): string {
   const $ = cheerio.load(html, undefined, false);
-  $.root().find("*").addBack().contents().each((_, node) => {
-    if (node.type !== "text") return;
-    if (node.parent?.type === "root" && /^\s*$/.test(node.data ?? "")) {
-      node.data = "";
-      return;
-    }
-    const previous = node.prev;
-    const next = node.next;
-    let value = (node.data ?? "").replace(/\s+/g, " ");
-    if (!previous) value = value.trimStart();
-    if (!next) value = value.trimEnd();
-    node.data = value;
-  });
+  $.root()
+    .find("*")
+    .addBack()
+    .contents()
+    .each((_, node) => {
+      if (node.type !== "text") return;
+      if (node.parent?.type === "root" && /^\s*$/.test(node.data ?? "")) {
+        node.data = "";
+        return;
+      }
+      const previous = node.prev;
+      const next = node.next;
+      let value = (node.data ?? "").replace(/\s+/g, " ");
+      if (!previous) value = value.trimStart();
+      if (!next) value = value.trimEnd();
+      node.data = value;
+    });
   return ($.root().html() ?? "").trim();
 }
 
@@ -60,6 +84,10 @@ function normalizeDescriptionHtml(html: string): string {
   return normalizeHtmlWhitespace(sanitized);
 }
 
+export function sanitizeDescriptionHtml(html: string): string {
+  return normalizeDescriptionHtml(html);
+}
+
 function textFromHtml(html: string): string {
   const $ = cheerio.load(html, undefined, false);
   const collect = (nodes: ReturnType<typeof $>): string =>
@@ -70,7 +98,9 @@ function textFromHtml(html: string): string {
         if (node.type !== "tag") return "";
         if (node.tagName === "br") return " ";
         const content = collect($(node).contents());
-        return BLOCK_TAGS.has(node.tagName) || node.parent?.type === "root" ? `${content} ` : content;
+        return BLOCK_TAGS.has(node.tagName) || node.parent?.type === "root"
+          ? `${content} `
+          : content;
       })
       .join("");
   return normalizeText(collect($.root().contents()));
@@ -79,7 +109,11 @@ function textFromHtml(html: string): string {
 export function normalizeCanonicalJobUrl(value: string): string {
   const url = new URL(value);
   for (const key of [...url.searchParams.keys()]) {
-    if (/^utm_/i.test(key) || key.toLowerCase() === "gh_src" || key.toLowerCase() === "lever-source") {
+    if (
+      /^utm_/i.test(key) ||
+      key.toLowerCase() === "gh_src" ||
+      key.toLowerCase() === "lever-source"
+    ) {
       url.searchParams.delete(key);
     }
   }
@@ -125,7 +159,8 @@ export function normalizeScrapedJob(job: ScrapedJob): NormalizedJob {
   const title = normalizeText(job.title);
   const locations = normalizeLocations(job.locations);
   const compensation = normalizeCompensation(job.compensation);
-  const compensationText = job.compensationText === null ? null : normalizeText(job.compensationText);
+  const compensationText =
+    job.compensationText === null ? null : normalizeText(job.compensationText);
   const descriptionHtml = normalizeDescriptionHtml(job.descriptionHtml);
   const descriptionText = textFromHtml(descriptionHtml);
   const qualifications = extractQualifications(descriptionHtml);

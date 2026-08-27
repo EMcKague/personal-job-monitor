@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { ScrapedJob } from "./contracts";
-import { normalizeCanonicalJobUrl, normalizeScrapedJob } from "./normalize-job";
+import {
+  normalizeCanonicalJobUrl,
+  normalizeScrapedJob,
+  sanitizeDescriptionHtml,
+} from "./normalize-job";
 
 const scrapedJob: ScrapedJob = {
   sourceJobId: "job-9",
@@ -26,6 +30,19 @@ const scrapedJob: ScrapedJob = {
 };
 
 describe("normalizeScrapedJob", () => {
+  it("exposes the exact persisted-description sanitizer for safe read boundaries", () => {
+    expect(
+      sanitizeDescriptionHtml(`
+        <div style="color:red" onclick="steal()"><p>Safe <strong>content</strong>.</p></div>
+        <script>steal()</script><img src=x onerror="steal()">
+        <a href="javascript:steal()">Bad</a><a href="http://unsafe.example.com">HTTP</a>
+        <a href="https://safe.example.com" rel="opener" target="_blank">HTTPS</a>
+      `),
+    ).toBe(
+      '<p>Safe <strong>content</strong>.</p><a>Bad</a><a>HTTP</a><a href="https://safe.example.com">HTTPS</a>',
+    );
+  });
+
   it("exports the canonical job identity normalization used by ingestion", () => {
     expect(
       normalizeCanonicalJobUrl(
