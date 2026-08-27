@@ -106,6 +106,13 @@ export const BrowserAssignmentsSchema = z.object({
   sources: z.array(SourceAssignmentSchema),
 });
 
+export const BrowserSourcesRequestSchema = z
+  .object({
+    trigger: z.enum(["schedule", "manual"]),
+    requestedSourceId: z.uuid().optional(),
+  })
+  .strict();
+
 export const BrowserIngestRequestSchema = z.object({
   scanRunId: z.uuid(),
   sourceId: z.uuid(),
@@ -150,6 +157,7 @@ export type Diagnostic = z.infer<typeof DiagnosticSchema>;
 export type SourceConfig = z.infer<typeof SourceConfigSchema>;
 export type SourceAssignment = z.infer<typeof SourceAssignmentSchema>;
 export type BrowserAssignments = z.infer<typeof BrowserAssignmentsSchema>;
+export type BrowserSourcesRequest = z.infer<typeof BrowserSourcesRequestSchema>;
 export type BrowserIngestRequest = z.infer<typeof BrowserIngestRequestSchema>;
 export type BrowserIngestResponse = z.infer<typeof BrowserIngestResponseSchema>;
 export type BrowserCompleteRequest = z.infer<typeof BrowserCompleteRequestSchema>;

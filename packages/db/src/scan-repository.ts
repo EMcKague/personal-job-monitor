@@ -1,5 +1,6 @@
 import { and, eq, gt, lte, sql } from "drizzle-orm";
 import type { Database } from "./client";
+import { BrowserIngestionConflictError } from "./ingest-result";
 import type { JobTransaction } from "./job-repository";
 import { immediateOutboxDetails } from "./notification-repository";
 import {
@@ -108,6 +109,47 @@ export async function completeScanRun(
   input: CompleteScanRunInput,
 ): Promise<{ finalized: boolean; run: ScanRun }> {
   return db.transaction((tx) => completeScanRunInTransaction(tx, input));
+}
+
+export async function completeBrowserScanRun(
+  db: Database,
+  input: { id: string; finishedAt: Date },
+): Promise<{ finalized: boolean; run: ScanRun }> {
+  return db.transaction(async (tx) => {
+    const [run] = await tx
+      .select()
+      .from(scanRuns)
+      .where(eq(scanRuns.id, input.id))
+      .limit(1)
+      .for("update");
+    if (!run) throw new BrowserIngestionConflictError("scan_not_found");
+    if (run.runtime !== "github_actions") {
+      throw new BrowserIngestionConflictError("scan_not_browser");
+    }
+    if (run.status !== "running") return { finalized: false, run };
+
+    const outcomes = await tx
+      .select({ complete: sourceScans.complete })
+      .from(sourceScans)
+      .where(eq(sourceScans.scanRunId, run.id));
+    const sourcesSucceeded = Math.min(
+      outcomes.filter(({ complete }) => complete).length,
+      run.expectedSources,
+    );
+    const sourcesFailed = Math.max(0, run.expectedSources - sourcesSucceeded);
+    const status: Exclude<ScanStatus, "running"> =
+      run.expectedSources === 0 || sourcesSucceeded === run.expectedSources
+        ? "complete"
+        : sourcesSucceeded === 0
+          ? "failed"
+          : "partial";
+    return completeScanRunInTransaction(tx, {
+      id: run.id,
+      status,
+      finishedAt: input.finishedAt,
+      summary: { sourcesSucceeded, sourcesFailed },
+    });
+  });
 }
 
 export async function completeScanRunInTransaction(

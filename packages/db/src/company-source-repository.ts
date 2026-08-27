@@ -74,6 +74,38 @@ export type LeaseSourcesInput = {
   leaseMs: number;
 };
 
+export async function findSourceWithCompanyById(
+  db: Database,
+  id: string,
+): Promise<SourceWithCompany | null> {
+  const [row] = await db
+    .select({ source: sources, company: companies })
+    .from(sources)
+    .innerJoin(companies, eq(sources.companyId, companies.id))
+    .where(and(eq(sources.id, id), isNull(sources.archivedAt), isNull(companies.archivedAt)))
+    .limit(1);
+  return row ? { ...row.source, company: row.company } : null;
+}
+
+export async function findSourceWithCompanyByUrl(
+  db: Database,
+  url: string,
+): Promise<SourceWithCompany | null> {
+  const [row] = await db
+    .select({ source: sources, company: companies })
+    .from(sources)
+    .innerJoin(companies, eq(sources.companyId, companies.id))
+    .where(
+      and(
+        isNull(sources.archivedAt),
+        isNull(companies.archivedAt),
+        sql`${sources.url} = normalize_source_url(${url})`,
+      ),
+    )
+    .limit(1);
+  return row ? { ...row.source, company: row.company } : null;
+}
+
 function normalizedCompanyName(name: string): string {
   return name.trim().replace(/\s+/g, " ");
 }
