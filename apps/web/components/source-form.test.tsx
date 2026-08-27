@@ -34,7 +34,17 @@ function runtime(overrides: Partial<SourceActionRuntime> = {}): SourceActionRunt
     resetClassification: async () => undefined,
     pauseSource: async () => undefined,
     archiveSource: async () => undefined,
-    scanSourceNow: async () => undefined,
+    scanSourceNow: async () => ({
+      outcome: "succeeded",
+      summary: {
+        scanRunId: "00000000-0000-4000-8000-000000000002",
+        sourcesSucceeded: 1,
+        sourcesFailed: 0,
+        skipped: false,
+        newApplyNowJobIds: [],
+        newGoalJobIds: [],
+      },
+    }),
     now: () => new Date("2026-08-27T15:00:00.000Z"),
     revalidatePath: () => undefined,
     ...overrides,
@@ -141,5 +151,33 @@ describe("SourceForm", () => {
     expect(screen.getByText("Manual adapter and runtime override")).toBeVisible();
     expect(screen.getByText("Warning")).toBeVisible();
     expect(screen.getByText("The board markup changed.")).toBeVisible();
+  });
+
+  it("labels detection confidence as not recorded when it cannot be recovered exactly", () => {
+    render(
+      <SourceForm
+        action={async () => state()}
+        mode="edit"
+        classification={{
+          detectedAdapter: "unsupported",
+          detectedRuntime: "vercel",
+          detectionConfidence: null,
+          effectiveAdapter: "unsupported",
+          effectiveRuntime: "vercel",
+          adapterOverridden: false,
+          runtimeOverridden: false,
+          status: "unsupported",
+          diagnostics: [
+            {
+              category: "policy_disallowed",
+              message: "The source did not pass policy checks.",
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Not recorded")).toBeVisible();
+    expect(screen.queryByText(/high confidence/i)).not.toBeInTheDocument();
   });
 });

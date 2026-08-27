@@ -3,12 +3,13 @@ import {
   completeScanRun,
   createScanRun,
   finalizeStaleBrowserRun as finalizeStaleBrowserRunInDatabase,
-  ingestScrapeResultWithSourceScan,
+  ingestLightweightScrapeResultWithSourceScan,
   leaseSources,
   listStaleBrowserRunIds,
-  recordSourceScan,
+  markLightweightSourceAttempted,
+  recordLightweightSourceScan,
   releaseSourceLease,
-  updateSource,
+  updateLightweightSourceHealth,
   type Database,
   type SourceWithCompany,
 } from "@job-monitor/db";
@@ -70,14 +71,14 @@ export function createDatabaseScanPorts(
       for (const row of rows) leasedRows.set(sourceKey(input.scanRunId, row.id), row);
       return rows.map(leasedSource);
     },
-    async markSourceAttempted({ sourceId, attemptedAt }) {
-      await updateSource(db, sourceId, { lastAttemptedAt: attemptedAt });
+    async markSourceAttempted(input) {
+      await markLightweightSourceAttempted(db, input);
     },
     async ingestResult(input) {
-      const source = leasedRows.get(sourceKey(input.scanRunId, input.source.id));
+      const source = leasedRows.get(sourceKey(input.fence.scanRunId, input.source.id));
       if (!source) throw new Error(`leased source context not found: ${input.source.id}`);
-      const { summary } = await ingestScrapeResultWithSourceScan(db, {
-        scanRunId: input.scanRunId,
+      const { summary } = await ingestLightweightScrapeResultWithSourceScan(db, {
+        fence: input.fence,
         source,
         result: input.result,
         observedAt: input.observedAt,
@@ -95,16 +96,22 @@ export function createDatabaseScanPorts(
       return summary;
     },
     async recordSourceScan(input) {
-      await recordSourceScan(db, input);
+      await recordLightweightSourceScan(db, {
+        fence: input.fence,
+        sourceScan: {
+          adapterType: input.sourceScan.adapterType,
+          startedAt: input.sourceScan.startedAt,
+          finishedAt: input.sourceScan.finishedAt,
+          durationMs: input.sourceScan.durationMs,
+          observedCount: input.sourceScan.observedCount,
+          complete: input.sourceScan.complete,
+          status: input.sourceScan.status,
+          diagnostics: input.sourceScan.diagnostics,
+        },
+      });
     },
     async updateSourceHealth(input) {
-      await updateSource(db, input.sourceId, {
-        status: input.health.status,
-        consecutiveFailures: input.health.consecutiveFailures,
-        consecutiveBudgetFailures: input.health.consecutiveBudgetFailures,
-        ...(input.lastSucceededAt ? { lastSucceededAt: input.lastSucceededAt } : {}),
-        ...(input.lastJobCount !== undefined ? { lastJobCount: input.lastJobCount } : {}),
-      });
+      await updateLightweightSourceHealth(db, input);
     },
     async releaseSourceLease(input) {
       try {

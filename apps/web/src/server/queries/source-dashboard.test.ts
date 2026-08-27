@@ -53,6 +53,8 @@ async function insertRun(input: {
   startedAt: Date;
   finishedAt?: Date;
   summary?: Record<string, unknown>;
+  expectedSources?: number;
+  completedSources?: number;
 }) {
   const [run] = await testDb
     .insert(scanRuns)
@@ -64,8 +66,9 @@ async function insertRun(input: {
       startedAt: input.startedAt,
       status: input.status,
       finishedAt: input.finishedAt ?? null,
-      expectedSources: 1,
-      completedSources: input.status === "running" ? 0 : 1,
+      expectedSources: input.expectedSources ?? 1,
+      completedSources:
+        input.completedSources ?? (input.status === "running" ? 0 : (input.expectedSources ?? 1)),
       summary: input.summary ?? {},
     })
     .returning();
@@ -106,6 +109,31 @@ async function insertDiscovery(input: {
     eventType: "discovered",
     matchCategory: input.category,
     createdAt: input.createdAt,
+  });
+}
+
+async function insertDeliveredDigest(input: { key: string; payload: unknown; sentAt: Date }) {
+  const [outbox] = await testDb
+    .insert(notificationOutbox)
+    .values({
+      type: "digest",
+      idempotencyKey: input.key,
+      payload: input.payload as Record<string, unknown>,
+      status: "delivered",
+      nextAttemptAt: input.sentAt,
+      createdAt: input.sentAt,
+      updatedAt: input.sentAt,
+    })
+    .returning({ id: notificationOutbox.id });
+  if (!outbox) throw new Error("digest outbox fixture was not inserted");
+  await testDb.insert(notifications).values({
+    outboxId: outbox.id,
+    type: "digest",
+    recipient: "owner@example.com",
+    status: "delivered",
+    resendMessageId: `resend-${input.key}`,
+    sentAt: input.sentAt,
+    createdAt: input.sentAt,
   });
 }
 
@@ -281,14 +309,57 @@ describe("overview dashboard query", () => {
     expect(overview.lastDeliveredDigestAt).toBeNull();
   });
 
+  it("separates the latest delivery timestamp from the greatest valid delivered cutoff", async () => {
+    const greatestCutoff = new Date("2026-08-27T16:00:00.000Z");
+    await insertDeliveredDigest({
+      key: "digest:greatest-cutoff",
+      payload: { window: { to: greatestCutoff.toISOString() } },
+      sentAt: new Date("2026-08-27T17:00:00.000Z"),
+    });
+    await insertDeliveredDigest({
+      key: "digest:older-cutoff-delivered-later",
+      payload: { window: { to: "2026-08-27T15:00:00.000Z" } },
+      sentAt: new Date("2026-08-27T17:20:00.000Z"),
+    });
+    await insertDeliveredDigest({
+      key: "digest:malformed-newest",
+      payload: { window: { to: "not-an-iso-timestamp" } },
+      sentAt: new Date("2026-08-27T17:40:00.000Z"),
+    });
+    const latestDelivery = new Date("2026-08-27T17:50:00.000Z");
+    await insertDeliveredDigest({
+      key: "digest:future-newest",
+      payload: { window: { to: "2026-08-27T18:00:00.001Z" } },
+      sentAt: latestDelivery,
+    });
+
+    const overview = await loadOverviewDashboard(testDb, NOW);
+
+    expect(overview.discoveryWindowStartedAt).toEqual(greatestCutoff);
+    expect(overview.lastDeliveredDigestAt).toEqual(latestDelivery);
+  });
+
   it("preserves an explicit zero-success scan summary", async () => {
-    await insertRun({
+    const { source } = await insertCompanySource("Explicit zero", "warning");
+    const run = await insertRun({
       key: "lightweight-all-failed",
       runtime: "vercel",
       status: "failed",
       startedAt: new Date("2026-08-27T13:00:00.000Z"),
       finishedAt: new Date("2026-08-27T13:01:00.000Z"),
       summary: { sourcesSucceeded: 0, sourcesFailed: 1 },
+    });
+    await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: source.id,
+      adapterType: "static-html",
+      startedAt: run.startedAt,
+      finishedAt: run.finishedAt!,
+      durationMs: 60_000,
+      observedCount: 1,
+      complete: true,
+      status: "healthy",
+      diagnostics: [],
     });
 
     const overview = await loadOverviewDashboard(testDb, NOW);
@@ -297,6 +368,47 @@ describe("overview dashboard query", () => {
       status: "failed",
       sourcesSucceeded: 0,
       sourcesFailed: 1,
+    });
+  });
+
+  it("derives legacy terminal success from complete scans rather than completed rows", async () => {
+    const complete = await insertCompanySource("Legacy complete", "healthy");
+    const incomplete = await insertCompanySource("Legacy incomplete", "warning");
+    await insertCompanySource("Legacy missing", "failing");
+    const browser = await insertRun({
+      key: "browser-legacy-mixed",
+      runtime: "github_actions",
+      status: "partial",
+      startedAt: new Date("2026-08-27T14:00:00.000Z"),
+      finishedAt: new Date("2026-08-27T14:02:00.000Z"),
+      expectedSources: 3,
+      completedSources: 2,
+      summary: {},
+    });
+    for (const [sourceId, isComplete] of [
+      [complete.source.id, true],
+      [incomplete.source.id, false],
+    ] as const) {
+      await recordSourceScan(testDb, {
+        scanRunId: browser.id,
+        sourceId,
+        adapterType: "playwright",
+        startedAt: browser.startedAt,
+        finishedAt: browser.finishedAt!,
+        durationMs: 120_000,
+        observedCount: 1,
+        complete: isComplete,
+        status: isComplete ? "healthy" : "warning",
+        diagnostics: [],
+      });
+    }
+
+    const overview = await loadOverviewDashboard(testDb, NOW);
+
+    expect(overview.lastBrowserScan).toMatchObject({
+      id: browser.id,
+      sourcesSucceeded: 1,
+      sourcesFailed: 2,
     });
   });
 
@@ -424,6 +536,24 @@ describe("bounded source read models", () => {
       { category: "unexpected_error", message: "Third diagnostic." },
     ]);
     expect(JSON.stringify(detail)).not.toContain("must not render");
+  });
+
+  it("does not invent confidence for an ambiguous policy-disallowed detection", async () => {
+    const { source } = await insertCompanySource("Ambiguous policy", "unsupported", {
+      detectedAdapterType: "unsupported",
+      adapterType: "unsupported",
+      classificationDiagnostics: [
+        {
+          category: "policy_disallowed",
+          message: "The source did not pass policy checks.",
+          retryable: false,
+        },
+      ],
+    });
+
+    const detail = await loadSourceDetail(testDb, source.id);
+
+    expect(detail?.detectionConfidence).toBeNull();
   });
 
   it("returns null for an archived or unknown source detail", async () => {

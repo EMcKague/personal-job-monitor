@@ -16,6 +16,7 @@ import {
   pauseSourceById,
   resetSourceClassificationWithDependencies,
   scanSourceNowWithDependencies,
+  SourceManagementConflictError,
   updateSourceFromUrlWithDependencies,
   type SourceDetectionDependencies,
 } from "./source-management";
@@ -208,6 +209,162 @@ describe("source editing and detection", () => {
     });
   });
 
+  it.each([
+    [
+      "root slash, default port, host case, and empty fragment",
+      "https://example.com",
+      "https://EXAMPLE.com:0443/#",
+    ],
+    ["trailing path slash", "https://example.com/jobs", "https://example.com/jobs/"],
+    ["empty fragment", "https://example.com/jobs", "https://example.com/jobs#"],
+    ["raw whitespace compatibility", "https://example.com/a%20b", "https://example.com/a b"],
+    [
+      "malformed percent compatibility",
+      "https://example.com/100%25remote",
+      "https://example.com/100%remote",
+    ],
+    [
+      "query backslash compatibility",
+      "https://example.com/jobs?q=a%5Cb",
+      "https://example.com/jobs?q=a\\b",
+    ],
+  ])(
+    "treats %s as the unchanged database-owned URL identity",
+    async (_label, storedUrl, submittedUrl) => {
+      const { source } = await createFixture({
+        url: storedUrl,
+        status: "cost_blocked",
+        active: false,
+      });
+      const leaseExpiresAt = new Date("2026-08-28T15:00:00.000Z");
+      await updateSource(testDb, source.id, {
+        consecutiveFailures: 4,
+        consecutiveBudgetFailures: 2,
+        leaseOwner: "still-owned",
+        leaseExpiresAt,
+      });
+      let detections = 0;
+
+      const updated = await updateSourceFromUrlWithDependencies(
+        {
+          sourceId: source.id,
+          companyName: "Renamed company",
+          companyKind: "goal",
+          sourceName: "Renamed source",
+          url: submittedUrl,
+        },
+        detectionDependencies({
+          detect: async () => {
+            detections += 1;
+            return detection();
+          },
+        }),
+      );
+
+      expect(detections).toBe(0);
+      expect(updated).toMatchObject({
+        url: storedUrl,
+        adapterType: "playwright",
+        runtime: "github_actions",
+        adapterOverrideType: "playwright",
+        runtimeOverride: "github_actions",
+        adapterConfig: { itemSelector: ".job", titleSelector: ".title", urlSelector: "a" },
+        status: "cost_blocked",
+        active: false,
+        consecutiveFailures: 4,
+        consecutiveBudgetFailures: 2,
+        leaseOwner: "still-owned",
+        leaseExpiresAt,
+      });
+    },
+  );
+
+  it("rejects an edit when the source URL changes while detection is in flight", async () => {
+    const { source } = await createFixture();
+    let releaseDetection!: () => void;
+    const detectionStarted = new Promise<void>((resolve) => {
+      releaseDetection = resolve;
+    });
+    let allowDetection!: () => void;
+    const detectionBlocked = new Promise<void>((resolve) => {
+      allowDetection = resolve;
+    });
+    const editing = updateSourceFromUrlWithDependencies(
+      {
+        sourceId: source.id,
+        companyName: "Stale edit",
+        companyKind: "goal",
+        sourceName: "Stale source",
+        url: "https://jobs.lever.co/stale",
+      },
+      detectionDependencies({
+        detect: async () => {
+          releaseDetection();
+          await detectionBlocked;
+          return detection();
+        },
+      }),
+    );
+    await detectionStarted;
+    await updateSource(testDb, source.id, {
+      url: "https://example.com/concurrent",
+      adapterType: "static-html",
+      runtime: "vercel",
+      adapterConfig: {},
+    });
+    allowDetection();
+
+    await expect(editing).rejects.toBeInstanceOf(SourceManagementConflictError);
+    expect(await findSourceWithCompanyById(testDb, source.id)).toMatchObject({
+      name: "Original careers",
+      url: "https://example.com/concurrent",
+      adapterType: "static-html",
+      runtime: "vercel",
+      adapterConfig: {},
+      company: { name: "Original company", kind: "standard" },
+    });
+  });
+
+  it("rejects a reset when the source URL changes while detection is in flight", async () => {
+    const { source } = await createFixture();
+    let reportDetectionStarted!: () => void;
+    const detectionStarted = new Promise<void>((resolve) => {
+      reportDetectionStarted = resolve;
+    });
+    let releaseDetection!: () => void;
+    const detectionBlocked = new Promise<void>((resolve) => {
+      releaseDetection = resolve;
+    });
+    const resetting = resetSourceClassificationWithDependencies(
+      source.id,
+      detectionDependencies({
+        detect: async () => {
+          reportDetectionStarted();
+          await detectionBlocked;
+          return detection();
+        },
+      }),
+    );
+    await detectionStarted;
+    await updateSource(testDb, source.id, {
+      url: "https://example.com/concurrent-reset",
+      adapterType: "greenhouse",
+      runtime: "vercel",
+      adapterConfig: { boardToken: "concurrent" },
+    });
+    releaseDetection();
+
+    await expect(resetting).rejects.toBeInstanceOf(SourceManagementConflictError);
+    expect(await findSourceWithCompanyById(testDb, source.id)).toMatchObject({
+      url: "https://example.com/concurrent-reset",
+      adapterType: "greenhouse",
+      runtime: "vercel",
+      adapterConfig: { boardToken: "concurrent" },
+      adapterOverrideType: "playwright",
+      runtimeOverride: "github_actions",
+    });
+  });
+
   it("reruns safe detection on reset, clears overrides and leases, and preserves scan history", async () => {
     const { source } = await createFixture({
       status: "cost_blocked",
@@ -327,11 +484,19 @@ describe("manual lightweight source scan", () => {
     });
     const invocations: unknown[] = [];
 
-    await scanSourceNowWithDependencies(source.id, {
+    const outcome = await scanSourceNowWithDependencies(source.id, {
       loadSource: (sourceId) => findSourceWithCompanyById(testDb, sourceId),
       now: () => NOW,
       runScan: async (input) => {
         invocations.push(input);
+        return {
+          scanRunId: "20000000-0000-4000-8000-000000000001",
+          skipped: false,
+          sourcesSucceeded: 1,
+          sourcesFailed: 0,
+          newApplyNowJobIds: [],
+          newGoalJobIds: [],
+        };
       },
     });
 
@@ -345,7 +510,47 @@ describe("manual lightweight source scan", () => {
         concurrency: 1,
       },
     ]);
+    expect(outcome).toMatchObject({ outcome: "succeeded", summary: { sourcesSucceeded: 1 } });
   });
+
+  it.each([
+    ["a lease race", { skipped: true, sourcesSucceeded: 0, sourcesFailed: 0 }, "busy"],
+    ["zero terminal outcomes", { skipped: false, sourcesSucceeded: 0, sourcesFailed: 0 }, "busy"],
+    [
+      "one failed terminal outcome",
+      { skipped: false, sourcesSucceeded: 0, sourcesFailed: 1 },
+      "failed",
+    ],
+    [
+      "one successful terminal outcome",
+      { skipped: false, sourcesSucceeded: 1, sourcesFailed: 0 },
+      "succeeded",
+    ],
+  ] as const)(
+    "classifies %s without losing the durable scan summary",
+    async (_label, counts, outcome) => {
+      const { source } = await createFixture({
+        adapterType: "static-html",
+        runtime: "vercel",
+        status: "healthy",
+        active: true,
+      });
+      const summary = {
+        scanRunId: "20000000-0000-4000-8000-000000000001",
+        ...counts,
+        newApplyNowJobIds: [],
+        newGoalJobIds: [],
+      };
+
+      await expect(
+        scanSourceNowWithDependencies(source.id, {
+          loadSource: (sourceId) => findSourceWithCompanyById(testDb, sourceId),
+          now: () => NOW,
+          runScan: async () => summary,
+        }),
+      ).resolves.toEqual({ outcome, summary });
+    },
+  );
 
   it.each([
     [
@@ -367,6 +572,14 @@ describe("manual lightweight source scan", () => {
         now: () => NOW,
         runScan: async () => {
           invoked = true;
+          return {
+            scanRunId: "20000000-0000-4000-8000-000000000001",
+            skipped: false,
+            sourcesSucceeded: 1,
+            sourcesFailed: 0,
+            newApplyNowJobIds: [],
+            newGoalJobIds: [],
+          };
         },
       }),
     ).rejects.toThrow("Source is not eligible for a lightweight scan");

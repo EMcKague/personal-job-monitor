@@ -98,11 +98,11 @@ export function composeProductionSourceActionRuntime(): SourceActionRuntime {
           createAshbyAdapter(safeFetch),
           createStaticHtmlAdapter(safeFetch),
         ]);
-        await scanSourceNowWithDependencies(sourceId, {
+        return scanSourceNowWithDependencies(sourceId, {
           loadSource: (id) => findSourceWithCompanyById(db, id),
           now: () => new Date(),
           runScan: async (input) => {
-            await runLightweightScan({
+            return runLightweightScan({
               ...input,
               ports: createDatabaseScanPorts(db, { adapters }),
             });

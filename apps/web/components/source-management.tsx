@@ -73,6 +73,11 @@ export function SourceManagement({
     initialState,
   );
   const [scanState, scanFormAction, scanPending] = useActionState(scanNowAction, initialState);
+  const classificationFormKey = JSON.stringify([
+    source.adapterType,
+    source.runtime,
+    source.adapterConfig,
+  ]);
   const eligibleLightweight =
     source.active &&
     source.runtime === "vercel" &&
@@ -92,6 +97,7 @@ export function SourceManagement({
           saved, and existing scan history is never rewritten.
         </p>
         <form
+          key={classificationFormKey}
           className="management-form"
           action={overrideFormAction}
           aria-labelledby="manual-classification-heading"
@@ -114,6 +120,9 @@ export function SourceManagement({
                     : "adapterType-description"
                 }
               >
+                <option value="unsupported" disabled>
+                  Unsupported — choose an override
+                </option>
                 <option value="greenhouse">Greenhouse</option>
                 <option value="lever">Lever</option>
                 <option value="ashby">Ashby</option>

@@ -7,6 +7,7 @@ import {
   type SourceRuntime,
   type SourceStatus,
 } from "@job-monitor/db";
+import { loadDigestDeliveryState } from "./digest-delivery";
 
 export type DiagnosticView = { category: string; message: string };
 
@@ -59,7 +60,7 @@ export type SourceDetailView = SourceListView & {
   companyKind: CompanyKind;
   detectedAdapterType: string;
   detectedRuntime: SourceRuntime;
-  detectionConfidence: "high" | "medium" | "low";
+  detectionConfidence: "high" | "medium" | "low" | null;
   adapterConfig: Record<string, unknown>;
   classificationDiagnostics: DiagnosticView[];
   adapterOverrideType: string | null;
@@ -84,8 +85,6 @@ const statuses: SourceStatus[] = [
   "paused",
 ];
 
-type DigestRow = { sentAt: Date | null; payload: unknown };
-type RawDigestRow = { sentAt: Date | string | null; payload: unknown };
 type CountRow = { standardCount: number; goalCount: number };
 type HealthRow = { status: SourceStatus; count: number };
 type AttentionRow = {
@@ -124,6 +123,7 @@ function terminalScanView(
         summary: Record<string, unknown>;
       }
     | undefined,
+  fallbackSucceeded: number,
 ): ScanSummaryView | null {
   if (!row || row.status === "running" || row.finishedAt === null) return null;
   const explicitSucceeded = row.summary.sourcesSucceeded;
@@ -136,11 +136,11 @@ function terminalScanView(
     sourcesSucceeded:
       typeof explicitSucceeded === "number"
         ? nonnegativeNumber(explicitSucceeded)
-        : row.completedSources,
+        : fallbackSucceeded,
     sourcesFailed:
       typeof explicitFailed === "number"
         ? nonnegativeNumber(explicitFailed)
-        : Math.max(0, row.expectedSources - row.completedSources),
+        : Math.max(0, row.expectedSources - fallbackSucceeded),
   };
 }
 
@@ -159,34 +159,10 @@ function diagnosticViews(value: unknown): DiagnosticView[] {
   return output;
 }
 
-function latestDigestCutoff(row: DigestRow | undefined, now: Date): Date | null {
-  if (
-    !row ||
-    row.payload === null ||
-    typeof row.payload !== "object" ||
-    Array.isArray(row.payload)
-  ) {
-    return null;
-  }
-  const window = (row.payload as Record<string, unknown>).window;
-  if (window === null || typeof window !== "object" || Array.isArray(window)) return null;
-  const value = (window as Record<string, unknown>).to;
-  if (typeof value !== "string") return null;
-  const cutoff = new Date(value);
-  if (
-    Number.isNaN(cutoff.getTime()) ||
-    cutoff.toISOString() !== value ||
-    cutoff.getTime() > now.getTime()
-  ) {
-    return null;
-  }
-  return cutoff;
-}
-
 function detectionConfidence(
   adapterType: string,
   diagnostics: readonly DiagnosticView[],
-): "high" | "medium" | "low" {
+): "high" | "medium" | "low" | null {
   if (adapterType === "greenhouse" || adapterType === "lever" || adapterType === "ashby") {
     return "high";
   }
@@ -194,10 +170,9 @@ function detectionConfidence(
   if (adapterType === "static-html") {
     return diagnostics.some(({ category }) => category === "markup_changed") ? "medium" : "high";
   }
+  if (diagnostics.some(({ category }) => category === "policy_disallowed")) return null;
   return diagnostics.some(({ category }) =>
-    ["browser_blocked", "captcha_detected", "policy_disallowed", "payload_invalid"].includes(
-      category,
-    ),
+    ["browser_blocked", "captcha_detected", "payload_invalid"].includes(category),
   )
     ? "high"
     : "low";
@@ -211,20 +186,21 @@ async function latestTerminalScan(db: Database, runtime: SourceRuntime) {
   });
 }
 
-async function latestDeliveredDigest(db: Database): Promise<DigestRow | undefined> {
-  const rows = await db.$client<RawDigestRow[]>`
-    select n.sent_at as "sentAt", o.payload
-    from notifications n
-    inner join notification_outbox o on o.id = n.outbox_id
-    where n.type = 'digest'
-      and n.status = 'delivered'
-      and o.type = 'digest'
-      and o.status = 'delivered'
-    order by n.sent_at desc nulls last, n.id desc
-    limit 1
+async function completeSourceScanCounts(
+  db: Database,
+  scanRunIds: readonly string[],
+): Promise<Map<string, number>> {
+  if (scanRunIds.length === 0) return new Map();
+  const boundedIds = scanRunIds.slice(0, 2);
+  const rows = await db.$client<{ scanRunId: string; succeeded: number }[]>`
+    select
+      scan_run_id as "scanRunId",
+      count(distinct source_id) filter (where complete)::int as succeeded
+    from source_scans
+    where scan_run_id = any(${boundedIds}::uuid[])
+    group by scan_run_id
   `;
-  const row = rows[0];
-  return row ? { sentAt: nullableDate(row.sentAt), payload: row.payload } : undefined;
+  return new Map(rows.map(({ scanRunId, succeeded }) => [scanRunId, succeeded]));
 }
 
 async function discoveryCounts(db: Database, from: Date, to: Date): Promise<CountRow> {
@@ -305,16 +281,25 @@ export async function loadOverviewDashboard(
   const [lightweight, browser, digest, healthTotals, attentionSources] = await Promise.all([
     latestTerminalScan(db, "vercel"),
     latestTerminalScan(db, "github_actions"),
-    latestDeliveredDigest(db),
+    loadDigestDeliveryState(db, now),
     sourceHealthTotals(db),
     attentionSourceRows(db),
   ]);
-  const cutoff = latestDigestCutoff(digest, now) ?? new Date(now.getTime() - 86_400_000);
-  const counts = await discoveryCounts(db, cutoff, now);
+  const cutoff = digest.greatestValidCutoff ?? new Date(now.getTime() - 86_400_000);
+  const [counts, completeCounts] = await Promise.all([
+    discoveryCounts(db, cutoff, now),
+    completeSourceScanCounts(
+      db,
+      [lightweight?.id, browser?.id].filter((id): id is string => id !== undefined),
+    ),
+  ]);
   return {
-    lastLightweightScan: terminalScanView(lightweight),
-    lastBrowserScan: terminalScanView(browser),
-    lastDeliveredDigestAt: digest?.sentAt ?? null,
+    lastLightweightScan: terminalScanView(
+      lightweight,
+      lightweight ? (completeCounts.get(lightweight.id) ?? 0) : 0,
+    ),
+    lastBrowserScan: terminalScanView(browser, browser ? (completeCounts.get(browser.id) ?? 0) : 0),
+    lastDeliveredDigestAt: digest.lastDeliveredAt,
     discoveryWindowStartedAt: cutoff,
     newStandardJobs: counts.standardCount,
     newGoalJobs: counts.goalCount,

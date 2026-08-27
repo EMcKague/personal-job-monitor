@@ -14,7 +14,7 @@ export type SourceFormValues = {
 export type SourceClassification = {
   detectedAdapter: string;
   detectedRuntime: "vercel" | "github_actions";
-  detectionConfidence: "high" | "medium" | "low";
+  detectionConfidence: "high" | "medium" | "low" | null;
   effectiveAdapter: string;
   effectiveRuntime: "vercel" | "github_actions";
   adapterOverridden: boolean;
@@ -77,9 +77,9 @@ function ClassificationSummary({ classification }: { classification: SourceClass
         <div>
           <dt>Detection confidence</dt>
           <dd>
-            {classification.detectionConfidence.charAt(0).toUpperCase() +
-              classification.detectionConfidence.slice(1)}{" "}
-            confidence
+            {classification.detectionConfidence === null
+              ? "Not recorded"
+              : `${classification.detectionConfidence.charAt(0).toUpperCase()}${classification.detectionConfidence.slice(1)} confidence`}
           </dd>
         </div>
         <div>

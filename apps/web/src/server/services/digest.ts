@@ -6,6 +6,7 @@ import type {
 } from "@job-monitor/email";
 import { enqueueOutbox, type Database, type SourceStatus } from "@job-monitor/db";
 import { loadEmailJobs } from "./email-job-view";
+import { loadDigestDeliveryState } from "../queries/digest-delivery";
 
 export type DigestWindow = { from: Date; to: Date; denverLocalDate: string };
 
@@ -44,41 +45,10 @@ function diagnosticMessages(diagnostics: unknown[]): string[] {
   });
 }
 
-function deliveredDigestCutoff(payload: Record<string, unknown>, now: Date): Date | null {
-  const window = payload.window;
-  if (window === null || typeof window !== "object" || Array.isArray(window) || !("to" in window)) {
-    return null;
-  }
-  const value = window.to;
-  if (typeof value !== "string") return null;
-  const cutoff = new Date(value);
-  if (Number.isNaN(cutoff.getTime()) || cutoff.toISOString() !== value) return null;
-  return cutoff.getTime() <= now.getTime() ? cutoff : null;
-}
-
 async function digestWindow(db: Database, now: Date): Promise<DigestWindow> {
-  const delivered = await db.query.notifications.findMany({
-    columns: { outboxId: true },
-    where: (table, { and, eq }) => and(eq(table.type, "digest"), eq(table.status, "delivered")),
-  });
-  const outboxIds = [...new Set(delivered.map(({ outboxId }) => outboxId))];
-  const deliveredOutboxes =
-    outboxIds.length === 0
-      ? []
-      : await db.query.notificationOutbox.findMany({
-          columns: { payload: true },
-          where: (table, { and, eq, inArray }) =>
-            and(
-              inArray(table.id, outboxIds),
-              eq(table.type, "digest"),
-              eq(table.status, "delivered"),
-            ),
-        });
-  const previousCutoff = deliveredOutboxes
-    .flatMap(({ payload }) => deliveredDigestCutoff(payload, now) ?? [])
-    .sort((left, right) => right.getTime() - left.getTime())[0];
+  const { greatestValidCutoff } = await loadDigestDeliveryState(db, now);
   return {
-    from: previousCutoff ?? new Date(now.getTime() - 86_400_000),
+    from: greatestValidCutoff ?? new Date(now.getTime() - 86_400_000),
     to: now,
     denverLocalDate: denverLocalDate(now),
   };
@@ -101,17 +71,20 @@ async function sourceHealthPayload(
         });
   const companyById = new Map(companyRows.map((company) => [company.id, company.name]));
   const unhealthyIds = sourceRows.filter(({ status }) => status !== "healthy").map(({ id }) => id);
-  const recentScans =
+  const recentScans: Array<{ sourceId: string; diagnostics: unknown }> =
     unhealthyIds.length === 0
       ? []
-      : await db.query.sourceScans.findMany({
-          where: (table, { inArray }) => inArray(table.sourceId, unhealthyIds),
-          orderBy: (table, { desc }) => [desc(table.finishedAt), desc(table.id)],
-        });
+      : await db.$client<Array<{ sourceId: string; diagnostics: unknown }>>`
+          select distinct on (source_id)
+            source_id as "sourceId",
+            diagnostics
+          from source_scans
+          where source_id = any(${unhealthyIds}::uuid[])
+          order by source_id, finished_at desc, id desc
+        `;
   const latestDiagnostics = new Map<string, unknown[]>();
   for (const scan of recentScans) {
-    if (!latestDiagnostics.has(scan.sourceId))
-      latestDiagnostics.set(scan.sourceId, scan.diagnostics);
+    latestDiagnostics.set(scan.sourceId, Array.isArray(scan.diagnostics) ? scan.diagnostics : []);
   }
 
   const sourceHealth = Object.fromEntries(

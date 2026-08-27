@@ -8,7 +8,7 @@ import {
   type ScrapeResult,
   type SourceConfig,
 } from "@job-monitor/core";
-import type { ScanStatus, SourceStatus } from "@job-monitor/db";
+import type { LightweightScanFence, ScanStatus, SourceStatus } from "@job-monitor/db";
 import pLimit from "p-limit";
 import type { AdapterRegistry } from "../adapter-registry";
 import {
@@ -74,19 +74,22 @@ export type ScanPorts = {
     now: Date;
     leaseMs: number;
   }): Promise<LeasedScanSource[]>;
-  markSourceAttempted(input: { sourceId: string; attemptedAt: Date }): Promise<void>;
+  markSourceAttempted(input: { fence: LightweightScanFence; attemptedAt: Date }): Promise<void>;
   /** Persists sourceScan and all job/version/event ingestion in one transaction. */
   ingestResult(input: {
-    scanRunId: string;
+    fence: LightweightScanFence;
     source: LeasedScanSource;
     result: ScrapeResult;
     observedAt: Date;
     sourceScan: SourceScanRecord;
   }): Promise<IngestSummary>;
   /** Used for outcomes without ingestion and after a transactional ingestion rollback. */
-  recordSourceScan(input: SourceScanRecord): Promise<void>;
+  recordSourceScan(input: {
+    fence: LightweightScanFence;
+    sourceScan: SourceScanRecord;
+  }): Promise<void>;
   updateSourceHealth(input: {
-    sourceId: string;
+    fence: LightweightScanFence;
     health: SourceHealthUpdate;
     lastSucceededAt?: Date;
     lastJobCount?: number;
@@ -385,7 +388,8 @@ async function collectSourceOutcome(
   if (ports.now().getTime() >= deadlineAt) return terminalFailure(new GlobalDeadlineError());
 
   try {
-    await ports.markSourceAttempted({ sourceId: source.id, attemptedAt: ports.now() });
+    const fence = { scanRunId, sourceId: source.id };
+    await ports.markSourceAttempted({ fence, attemptedAt: ports.now() });
     const adapter = ports.adapters.get(source.adapterType);
     if (!adapter) {
       return {
@@ -431,7 +435,7 @@ async function collectSourceOutcome(
     const finishedAt = ports.now();
     try {
       const summary = await ports.ingestResult({
-        scanRunId,
+        fence,
         source,
         result: ingestibleResult,
         observedAt: finishedAt,
@@ -473,21 +477,23 @@ async function scanOneSource(
     outcome = terminalFailure(error);
   }
   let persistenceFailed = false;
+  const fence = { scanRunId, sourceId: source.id };
   try {
     const finishedAt = safeNow(ports, fallbackTime);
     const health = sourceHealth(source, outcome.healthOutcome);
     if (!outcome.sourceScanPersisted) {
       try {
-        await ports.recordSourceScan(
-          sourceScanRecord(source, scanRunId, startedAt, finishedAt, outcome, health),
-        );
+        await ports.recordSourceScan({
+          fence,
+          sourceScan: sourceScanRecord(source, scanRunId, startedAt, finishedAt, outcome, health),
+        });
       } catch {
         persistenceFailed = true;
       }
     }
     try {
       await ports.updateSourceHealth({
-        sourceId: source.id,
+        fence,
         health: persistenceFailed ? sourceHealth(source, "failure") : health,
         ...(outcome.success && !persistenceFailed
           ? { lastSucceededAt: finishedAt, lastJobCount: outcome.result?.jobs.length ?? 0 }

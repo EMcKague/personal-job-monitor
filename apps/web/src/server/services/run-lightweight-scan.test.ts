@@ -6,6 +6,7 @@ import {
   runLightweightScan,
   type LeasedScanSource,
   type ScanPorts,
+  type SourceScanRecord,
 } from "./run-lightweight-scan";
 
 const SOURCE_IDS = [
@@ -99,7 +100,7 @@ function fakePorts(options: FakeOptions = {}) {
     leases: [] as Parameters<ScanPorts["leaseSources"]>[0][],
     attempts: [] as string[],
     ingested: [] as ScrapeResult[],
-    scans: [] as Parameters<ScanPorts["recordSourceScan"]>[0][],
+    scans: [] as SourceScanRecord[],
     health: [] as Parameters<ScanPorts["updateSourceHealth"]>[0][],
     releases: [] as string[],
     sleeps: [] as number[],
@@ -150,8 +151,8 @@ function fakePorts(options: FakeOptions = {}) {
       }),
     markSourceAttempted:
       options.markSourceAttempted ??
-      (async ({ sourceId }) => {
-        calls.attempts.push(sourceId);
+      (async ({ fence }) => {
+        calls.attempts.push(fence.sourceId);
       }),
     ingestResult: async (input) => {
       const summary = options.ingest ? await options.ingest(input) : ingestSummary();
@@ -162,7 +163,7 @@ function fakePorts(options: FakeOptions = {}) {
     recordSourceScan:
       options.recordSourceScan ??
       (async (input) => {
-        calls.scans.push(input);
+        calls.scans.push(input.sourceScan);
       }),
     updateSourceHealth:
       options.updateSourceHealth ??
@@ -415,8 +416,8 @@ describe("runLightweightScan", () => {
     const queued = source(SOURCE_IDS[0]);
     const fake = fakePorts({
       sources: [queued],
-      markSourceAttempted: async ({ sourceId }) => {
-        fake.calls.attempts.push(sourceId);
+      markSourceAttempted: async ({ fence }) => {
+        fake.calls.attempts.push(fence.sourceId);
         fake.advance(100);
       },
     });
@@ -827,6 +828,77 @@ describe("runLightweightScan", () => {
     expect(fake.calls.completions[0]?.status).toBe("complete");
   });
 
+  it("carries an exact lightweight lease fence through every durable source write", async () => {
+    const writes: unknown[] = [];
+    const fake = fakePorts({
+      markSourceAttempted: async (input) => {
+        writes.push({ kind: "attempt", input });
+      },
+      ingest: async (input) => {
+        writes.push({ kind: "ingest", input });
+        return ingestSummary();
+      },
+      updateSourceHealth: async (input) => {
+        writes.push({ kind: "health", input });
+      },
+    });
+
+    await runLightweightScan(scheduledInput(fake.ports));
+
+    expect(writes).toEqual([
+      expect.objectContaining({
+        kind: "attempt",
+        input: expect.objectContaining({
+          fence: {
+            scanRunId: "20000000-0000-4000-8000-000000000001",
+            sourceId: SOURCE_IDS[0],
+          },
+        }),
+      }),
+      expect.objectContaining({
+        kind: "ingest",
+        input: expect.objectContaining({
+          fence: {
+            scanRunId: "20000000-0000-4000-8000-000000000001",
+            sourceId: SOURCE_IDS[0],
+          },
+        }),
+      }),
+      expect.objectContaining({
+        kind: "health",
+        input: expect.objectContaining({
+          fence: {
+            scanRunId: "20000000-0000-4000-8000-000000000001",
+            sourceId: SOURCE_IDS[0],
+          },
+        }),
+      }),
+    ]);
+  });
+
+  it("carries the same fence into the terminal source-scan fallback", async () => {
+    const records: unknown[] = [];
+    const fake = fakePorts({
+      ingest: async () => {
+        throw new Error("force transactional rollback");
+      },
+      recordSourceScan: async (input) => {
+        records.push(input);
+      },
+    });
+
+    await runLightweightScan(scheduledInput(fake.ports));
+
+    expect(records).toEqual([
+      expect.objectContaining({
+        fence: {
+          scanRunId: "20000000-0000-4000-8000-000000000001",
+          sourceId: SOURCE_IDS[0],
+        },
+      }),
+    ]);
+  });
+
   it("persists lastAttemptedAt before invoking the adapter", async () => {
     let attemptedBeforeAdapter = false;
     const fake = fakePorts({
@@ -848,8 +920,8 @@ describe("runLightweightScan", () => {
         adapterCalls += 1;
         return result(input.id);
       },
-      markSourceAttempted: async ({ sourceId }) => {
-        fake.calls.attempts.push(sourceId);
+      markSourceAttempted: async ({ fence }) => {
+        fake.calls.attempts.push(fence.sourceId);
         fake.advance(240_000);
       },
     });

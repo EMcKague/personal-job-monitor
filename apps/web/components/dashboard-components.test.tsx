@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import { AppNav } from "./app-nav";
 import { BrowserScanInstructions, githubWorkflowUrl } from "./browser-scan-instructions";
@@ -177,6 +178,96 @@ describe("source management controls", () => {
     );
 
     expect(screen.getByRole("button", { name: "Scan now" })).toBeVisible();
+  });
+
+  it("replaces stale classification controls after a same-route rerender before saving", async () => {
+    const submitted: FormData[] = [];
+    const reclassifyAction = async (
+      _previous: SourceActionState,
+      data: FormData,
+    ): Promise<SourceActionState> => {
+      submitted.push(data);
+      return {
+        status: "success",
+        fieldErrors: {},
+        formError: null,
+        message: "Saved",
+        sourceId: SOURCE_ID,
+      };
+    };
+    const commonActions = {
+      reclassifyAction,
+      pauseAction: action,
+      archiveAction: action,
+      scanNowAction: action,
+    };
+    const view = render(
+      <SourceManagement
+        source={{
+          id: SOURCE_ID,
+          adapterType: "playwright",
+          runtime: "github_actions",
+          adapterConfig: {
+            itemSelector: ".old-job",
+            titleSelector: ".old-title",
+            urlSelector: "a.old-apply",
+          },
+          status: "warning",
+          active: true,
+        }}
+        {...commonActions}
+      />,
+    );
+
+    view.rerender(
+      <SourceManagement
+        source={{
+          id: SOURCE_ID,
+          adapterType: "greenhouse",
+          runtime: "vercel",
+          adapterConfig: { boardToken: "fresh-board" },
+          status: "healthy",
+          active: true,
+        }}
+        {...commonActions}
+      />,
+    );
+
+    expect(screen.getByRole("combobox", { name: "Effective adapter" })).toHaveValue("greenhouse");
+    expect(screen.getByRole("combobox", { name: "Effective runtime" })).toHaveValue("vercel");
+    expect(screen.getByRole("textbox", { name: "Adapter configuration (JSON)" })).toHaveValue(
+      '{\n  "boardToken": "fresh-board"\n}',
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Save manual classification" }));
+    await waitFor(() => expect(submitted).toHaveLength(1));
+    expect(Object.fromEntries(submitted[0]!.entries())).toMatchObject({
+      adapterType: "greenhouse",
+      runtime: "vercel",
+      adapterConfig: '{\n  "boardToken": "fresh-board"\n}',
+    });
+  });
+
+  it("shows an explicit disabled placeholder for an unsupported detected adapter", () => {
+    render(
+      <SourceManagement
+        source={{
+          id: SOURCE_ID,
+          adapterType: "unsupported",
+          runtime: "vercel",
+          adapterConfig: {},
+          status: "policy_blocked",
+          active: false,
+        }}
+        reclassifyAction={action}
+        pauseAction={action}
+        archiveAction={action}
+        scanNowAction={action}
+      />,
+    );
+
+    expect(screen.getByRole("combobox", { name: "Effective adapter" })).toHaveValue("unsupported");
+    expect(screen.getByRole("option", { name: "Unsupported — choose an override" })).toBeDisabled();
   });
 });
 

@@ -195,6 +195,24 @@ async function countDurableCompletedSources(
   return Math.min(row?.count ?? 0, expectedSources);
 }
 
+async function countDurableSourceOutcomes(
+  tx: JobTransaction,
+  scanRunId: string,
+  expectedSources: number,
+): Promise<{ completed: number; succeeded: number }> {
+  const [row] = await tx
+    .select({
+      completed: sql<number>`count(distinct ${sourceScans.sourceId})::int`,
+      succeeded: sql<number>`count(distinct ${sourceScans.sourceId}) filter (where ${sourceScans.complete})::int`,
+    })
+    .from(sourceScans)
+    .where(eq(sourceScans.scanRunId, scanRunId));
+  return {
+    completed: Math.min(row?.completed ?? 0, expectedSources),
+    succeeded: Math.min(row?.succeeded ?? 0, expectedSources),
+  };
+}
+
 export async function listStaleBrowserRunIds(db: Database, now: Date): Promise<string[]> {
   const cutoff = new Date(now.getTime() - BROWSER_WORKFLOW_DEADLINE_MS);
   const rows = await db
@@ -256,15 +274,22 @@ export async function finalizeStaleBrowserRunInTransaction(
     )
     .orderBy(jobEvents.jobId);
   const jobIds = [...new Set(discovered.map(({ jobId }) => jobId))].sort();
-  const completedSources = await countDurableCompletedSources(tx, run.id, run.expectedSources);
+  const outcomes = await countDurableSourceOutcomes(tx, run.id, run.expectedSources);
+  const sourcesFailed = Math.max(0, run.expectedSources - outcomes.succeeded);
 
   const [completed] = await tx
     .update(scanRuns)
     .set({
       status: "partial",
       finishedAt: input.now,
-      completedSources,
-      summary: { ...run.summary, newApplyNowJobIds: jobIds, staleFinalized: true },
+      completedSources: outcomes.completed,
+      summary: {
+        ...run.summary,
+        sourcesSucceeded: outcomes.succeeded,
+        sourcesFailed,
+        newApplyNowJobIds: jobIds,
+        staleFinalized: true,
+      },
     })
     .where(and(eq(scanRuns.id, run.id), eq(scanRuns.status, "running")))
     .returning({ id: scanRuns.id });

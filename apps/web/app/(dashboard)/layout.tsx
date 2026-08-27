@@ -1,11 +1,7 @@
 import type { ReactNode } from "react";
 import { AppNav } from "../../components/app-nav";
-import { requireAdmin, signOut } from "../../src/auth";
-
-async function signOutFromDashboard() {
-  "use server";
-  await signOut({ redirectTo: "/signin" });
-}
+import { requireAdmin } from "../../src/auth";
+import { signOutFromDashboard } from "./actions";
 
 export default async function DashboardLayout({ children }: Readonly<{ children: ReactNode }>) {
   const session = await requireAdmin();

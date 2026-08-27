@@ -1,6 +1,8 @@
 import type { DetectionResult } from "@job-monitor/adapters";
 import {
   findSourceWithCompanyById,
+  lockSourceWithCompanyById,
+  normalizeSourceUrl,
   updateCompany,
   updateSource,
   type Database,
@@ -8,6 +10,7 @@ import {
   type SourceWithCompany,
 } from "@job-monitor/db";
 import type { ValidatedUrl } from "@job-monitor/core";
+import type { ScanSummary } from "./run-lightweight-scan";
 
 export type SourceDetectionDependencies = {
   db: Database;
@@ -25,7 +28,12 @@ export type ManualSourceScanDependencies = {
     now: Date;
     deadlineMs: number;
     concurrency: number;
-  }): Promise<void>;
+  }): Promise<ScanSummary>;
+};
+
+export type ManualSourceScanResult = {
+  outcome: "busy" | "failed" | "succeeded";
+  summary: ScanSummary;
 };
 
 export class SourceManagementConflictError extends Error {
@@ -68,6 +76,12 @@ async function requiredSource(db: Database, sourceId: string): Promise<SourceWit
   return source;
 }
 
+async function requiredLockedSource(db: Database, sourceId: string): Promise<SourceWithCompany> {
+  const source = await lockSourceWithCompanyById(db, sourceId);
+  if (!source) throw new SourceManagementConflictError();
+  return source;
+}
+
 export async function updateSourceFromUrlWithDependencies(
   input: {
     sourceId: string;
@@ -80,13 +94,19 @@ export async function updateSourceFromUrlWithDependencies(
 ): Promise<SourceWithCompany> {
   const existing = await requiredSource(dependencies.db, input.sourceId);
   const validated = await dependencies.validateUrl(input.url);
-  const url = validated.url.toString();
-  const changedUrl = url !== existing.url;
+  const [originalUrl, url] = await Promise.all([
+    normalizeSourceUrl(dependencies.db, existing.url),
+    normalizeSourceUrl(dependencies.db, validated.url.toString()),
+  ]);
+  const changedUrl = url !== originalUrl;
   const detection = changedUrl ? await dependencies.detect(url) : null;
 
   return dependencies.db.transaction(async (transaction) => {
     const db = transaction as unknown as Database;
-    const current = await requiredSource(db, input.sourceId);
+    const current = await requiredLockedSource(db, input.sourceId);
+    if ((await normalizeSourceUrl(db, current.url)) !== originalUrl) {
+      throw new SourceManagementConflictError("Source changed while detection was running");
+    }
     await updateCompany(db, current.companyId, {
       name: input.companyName,
       kind: input.companyKind,
@@ -106,8 +126,17 @@ export async function resetSourceClassificationWithDependencies(
 ): Promise<Source> {
   const source = await requiredSource(dependencies.db, sourceId);
   const validated = await dependencies.validateUrl(source.url);
-  const detection = await dependencies.detect(validated.url.toString());
-  return updateSource(dependencies.db, source.id, detectionPatch(detection));
+  const originalUrl = await normalizeSourceUrl(dependencies.db, source.url);
+  const detectionUrl = await normalizeSourceUrl(dependencies.db, validated.url.toString());
+  const detection = await dependencies.detect(detectionUrl);
+  return dependencies.db.transaction(async (transaction) => {
+    const db = transaction as unknown as Database;
+    const current = await requiredLockedSource(db, source.id);
+    if ((await normalizeSourceUrl(db, current.url)) !== originalUrl) {
+      throw new SourceManagementConflictError("Source changed while detection was running");
+    }
+    return updateSource(db, current.id, detectionPatch(detection));
+  });
 }
 
 export async function applySourceOverride(
@@ -153,7 +182,7 @@ export async function pauseSourceById(db: Database, sourceId: string): Promise<S
 export async function scanSourceNowWithDependencies(
   sourceId: string,
   dependencies: ManualSourceScanDependencies,
-): Promise<void> {
+): Promise<ManualSourceScanResult> {
   const source = await dependencies.loadSource(sourceId);
   if (
     !source ||
@@ -165,7 +194,7 @@ export async function scanSourceNowWithDependencies(
   ) {
     throw new SourceManagementConflictError("Source is not eligible for a lightweight scan");
   }
-  await dependencies.runScan({
+  const summary = await dependencies.runScan({
     trigger: "manual",
     slot: "manual",
     requestedSourceId: source.id,
@@ -173,4 +202,14 @@ export async function scanSourceNowWithDependencies(
     deadlineMs: 240_000,
     concurrency: 1,
   });
+  if (summary.skipped || (summary.sourcesSucceeded === 0 && summary.sourcesFailed === 0)) {
+    return { outcome: "busy", summary };
+  }
+  if (summary.sourcesSucceeded === 1 && summary.sourcesFailed === 0) {
+    return { outcome: "succeeded", summary };
+  }
+  if (summary.sourcesSucceeded === 0 && summary.sourcesFailed === 1) {
+    return { outcome: "failed", summary };
+  }
+  throw new SourceManagementConflictError("Manual scan returned an invalid source outcome");
 }

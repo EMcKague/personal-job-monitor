@@ -47,7 +47,17 @@ function runtime(overrides: Partial<SourceActionRuntime> = {}): SourceActionRunt
     resetClassification: async () => undefined,
     pauseSource: async () => undefined,
     archiveSource: async () => undefined,
-    scanSourceNow: async () => undefined,
+    scanSourceNow: async () => ({
+      outcome: "succeeded",
+      summary: {
+        scanRunId: "20000000-0000-4000-8000-000000000001",
+        skipped: false,
+        sourcesSucceeded: 1,
+        sourcesFailed: 0,
+        newApplyNowJobIds: [],
+        newGoalJobIds: [],
+      },
+    }),
     now: () => new Date("2026-08-27T15:00:00.000Z"),
     revalidatePath: () => undefined,
     ...overrides,
@@ -416,31 +426,73 @@ describe("source mutation durability boundaries", () => {
     ]);
   });
 
-  it("invokes one-source manual scan and revalidates only after it succeeds", async () => {
-    const events: string[] = [];
-    const result = await runScanSourceNowAction(
-      previousState(),
-      form({ sourceId: SOURCE_ID }),
-      dependencies({
-        compose: async () =>
-          runtime({
-            scanSourceNow: async (sourceId) => {
-              events.push(`scan:${sourceId}`);
-            },
-            revalidatePath: (path) => events.push(`revalidate:${path}`),
-          }),
-      }),
-    );
+  it.each([
+    {
+      label: "a lease race",
+      summary: { skipped: true, sourcesSucceeded: 0, sourcesFailed: 0 },
+      outcome: "busy",
+      expectedStatus: "error",
+      expectedMessage: "The source is already being scanned or is no longer eligible. Try again.",
+      expectedPaths: [],
+    },
+    {
+      label: "zero terminal outcomes",
+      summary: { skipped: false, sourcesSucceeded: 0, sourcesFailed: 0 },
+      outcome: "busy",
+      expectedStatus: "error",
+      expectedMessage: "The source is already being scanned or is no longer eligible. Try again.",
+      expectedPaths: [],
+    },
+    {
+      label: "one failed terminal outcome",
+      summary: { skipped: false, sourcesSucceeded: 0, sourcesFailed: 1 },
+      outcome: "failed",
+      expectedStatus: "error",
+      expectedMessage:
+        "The manual scan finished with a source failure. Review the latest diagnostics.",
+      expectedPaths: ["/", "/sources", `/sources/${SOURCE_ID}`],
+    },
+    {
+      label: "one successful terminal outcome",
+      summary: { skipped: false, sourcesSucceeded: 1, sourcesFailed: 0 },
+      outcome: "succeeded",
+      expectedStatus: "success",
+      expectedMessage: "Manual scan completed successfully",
+      expectedPaths: ["/", "/sources", `/sources/${SOURCE_ID}`],
+    },
+  ] as const)(
+    "reports $label accurately and revalidates only after a durable outcome",
+    async ({ summary, outcome, expectedStatus, expectedMessage, expectedPaths }) => {
+      const paths: string[] = [];
+      const result = await runScanSourceNowAction(
+        previousState(),
+        form({ sourceId: SOURCE_ID }),
+        dependencies({
+          compose: async () =>
+            runtime({
+              scanSourceNow: async () => ({
+                outcome,
+                summary: {
+                  scanRunId: "20000000-0000-4000-8000-000000000001",
+                  ...summary,
+                  newApplyNowJobIds: [],
+                  newGoalJobIds: [],
+                },
+              }),
+              revalidatePath: (path) => paths.push(path),
+            }),
+        }),
+      );
 
-    expect(result.status).toBe("success");
-    expect(events).toEqual([
-      `scan:${SOURCE_ID}`,
-      "revalidate:/",
-      "revalidate:/sources",
-      `revalidate:/sources/${SOURCE_ID}`,
-    ]);
+      expect(result.status).toBe(expectedStatus);
+      expect(result.message ?? result.formError).toBe(expectedMessage);
+      expect(paths).toEqual(expectedPaths);
+    },
+  );
 
+  it("does not revalidate when the manual scan throws before a durable outcome", async () => {
     const failureEvents: string[] = [];
+
     const failed = await runScanSourceNowAction(
       previousState(),
       form({ sourceId: SOURCE_ID }),

@@ -1,5 +1,6 @@
 import { parseStaticHtml } from "@job-monitor/adapters";
 import { z } from "zod";
+import type { ManualSourceScanResult } from "./services/source-management";
 
 export type SourceActionState = {
   status: "idle" | "error" | "success";
@@ -21,7 +22,7 @@ export type SourceActionRuntime = {
   resetClassification(sourceId: string): Promise<void>;
   pauseSource(sourceId: string): Promise<void>;
   archiveSource(sourceId: string, archivedAt: Date): Promise<void>;
-  scanSourceNow(sourceId: string): Promise<void>;
+  scanSourceNow(sourceId: string): Promise<ManualSourceScanResult>;
   now(): Date;
   revalidatePath(path: string): void;
 };
@@ -396,10 +397,25 @@ export async function runScanSourceNowAction(
   payload: SourceActionPayload,
   dependencies: SourceActionDependencies,
 ): Promise<SourceActionState> {
-  return sourceIdAction(
-    payload,
-    dependencies,
-    (runtime, sourceId) => runtime.scanSourceNow(sourceId),
-    "Manual scan completed",
-  );
+  await dependencies.authorize();
+  const id = z.uuid().safeParse(fieldValue(payload, "sourceId"));
+  if (!id.success) return errorState({ sourceId: "Source could not be identified" });
+  try {
+    const runtime = await dependencies.compose();
+    const result = await runtime.scanSourceNow(id.data);
+    if (result.outcome === "busy") {
+      return safeFailure(
+        "The source is already being scanned or is no longer eligible. Try again.",
+      );
+    }
+    revalidateSource(runtime, id.data);
+    if (result.outcome === "failed") {
+      return safeFailure(
+        "The manual scan finished with a source failure. Review the latest diagnostics.",
+      );
+    }
+    return successState("Manual scan completed successfully", id.data);
+  } catch {
+    return safeFailure("The source action could not be completed. Try again.");
+  }
 }

@@ -329,7 +329,7 @@ export async function ingestScrapeResultWithSourceScan(
   return db.transaction((tx) => ingestScrapeResultWithSourceScanInTransaction(tx, input));
 }
 
-async function ingestScrapeResultWithSourceScanInTransaction(
+export async function ingestScrapeResultWithSourceScanInTransaction(
   tx: JobTransaction,
   input: IngestScrapeResultWithSourceScanInput,
 ): Promise<{ sourceScan: SourceScan; summary: IngestSummary }> {

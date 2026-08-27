@@ -91,6 +91,35 @@ export async function findSourceWithCompanyById(
   return row ? { ...row.source, company: row.company } : null;
 }
 
+export async function lockSourceWithCompanyById(
+  db: Database,
+  id: string,
+): Promise<SourceWithCompany | null> {
+  const [source] = await db
+    .select()
+    .from(sources)
+    .where(and(eq(sources.id, id), isNull(sources.archivedAt)))
+    .limit(1)
+    .for("update");
+  if (!source) return null;
+
+  const [company] = await db
+    .select()
+    .from(companies)
+    .where(and(eq(companies.id, source.companyId), isNull(companies.archivedAt)))
+    .limit(1);
+  return company ? { ...source, company } : null;
+}
+
+export async function normalizeSourceUrl(db: Database, url: string): Promise<string> {
+  const [raw] = await db.execute(sql`select normalize_source_url(${url}) as url`);
+  const row = raw as { url?: unknown } | undefined;
+  if (typeof row?.url !== "string") {
+    throw new Error("source URL normalization returned no row");
+  }
+  return row.url;
+}
+
 export async function findSourceWithCompanyByUrl(
   db: Database,
   url: string,

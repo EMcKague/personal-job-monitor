@@ -787,6 +787,54 @@ describe("scan repository", () => {
     }
   });
 
+  it("stores exact succeeded and failed counts for mixed stale browser outcomes", async () => {
+    const complete = await createActiveSource("Stale complete", "github_actions");
+    const incomplete = await createActiveSource("Stale incomplete", "github_actions");
+    await createActiveSource("Stale missing", "github_actions");
+    const startedAt = new Date(noon.getTime() - 21 * 60_000);
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "browser:stale-mixed-outcomes",
+      runtime: "github_actions",
+      trigger: "schedule",
+      startedAt,
+      expectedSources: 3,
+    });
+    for (const [sourceId, isComplete] of [
+      [complete.source.id, true],
+      [incomplete.source.id, false],
+    ] as const) {
+      await recordSourceScan(testDb, {
+        scanRunId: run.id,
+        sourceId,
+        adapterType: "playwright",
+        startedAt,
+        finishedAt: new Date(startedAt.getTime() + 1_000),
+        durationMs: 1_000,
+        observedCount: 1,
+        complete: isComplete,
+        status: isComplete ? "healthy" : "warning",
+        diagnostics: [],
+      });
+    }
+
+    await expect(
+      finalizeStaleBrowserRun(testDb, { scanRunId: run.id, now: noon }),
+    ).resolves.toMatchObject({ finalized: true });
+
+    const [stored] = await testDb.select().from(scanRuns).where(eq(scanRuns.id, run.id));
+    expect(stored).toMatchObject({
+      status: "partial",
+      expectedSources: 3,
+      completedSources: 2,
+      summary: {
+        sourcesSucceeded: 1,
+        sourcesFailed: 2,
+        newApplyNowJobIds: [],
+        staleFinalized: true,
+      },
+    });
+  });
+
   it("rechecks workflow and source-lease expiry and finalizes without outbox when no matches exist", async () => {
     const liveWorkflow = await createScanRun(testDb, {
       idempotencyKey: "browser:workflow-live",
