@@ -26,6 +26,7 @@ import JobsPage from "./jobs/page";
 import NotificationsPage from "./notifications/page";
 import ScanDetailPage from "./scans/[scanRunId]/page";
 import ScansPage from "./scans/page";
+import type { DashboardJobDetailView } from "../../src/server/queries/dashboard";
 
 const JOB_ID = "00000000-0000-4000-8000-000000000001";
 const SCAN_ID = "00000000-0000-4000-8000-000000000002";
@@ -55,6 +56,47 @@ function observedThenable<T>(value: T, onRead: () => void): Promise<T> {
       return Promise.resolve(value).then(onFulfilled, onRejected);
     },
   } as Promise<T>;
+}
+
+function jobDetail(overrides: Partial<DashboardJobDetailView> = {}): DashboardJobDetailView {
+  return {
+    id: JOB_ID,
+    companyId: "00000000-0000-4000-8000-000000000003",
+    companyName: "Goal Co",
+    companyKind: "goal",
+    sourceId: "00000000-0000-4000-8000-000000000004",
+    sourceName: "Goal Co careers",
+    title: "Software Engineer",
+    titleFamily: "software-engineer",
+    seniority: "mid",
+    matchCategory: "apply_now",
+    matchReasons: ["included:software-engineer"],
+    locations: ["Denver, CO"],
+    remoteStatus: "hybrid",
+    applicationUrl: "https://careers.example.com/jobs/1",
+    active: true,
+    firstSeenAt: new Date("2026-08-20T12:00:00.000Z"),
+    lastSeenAt: new Date("2026-08-26T12:00:00.000Z"),
+    inactiveAt: null,
+    compensationMin: null,
+    compensationMax: null,
+    compensationCurrency: null,
+    compensationInterval: null,
+    compensationText: null,
+    descriptionHtml: "<p>Build software.</p>",
+    descriptionText: "Build software.",
+    minimumRequirements: [],
+    preferredQualifications: [],
+    qualificationConfidence: null,
+    sourcePostedAt: null,
+    sourceUpdatedAt: null,
+    sourceValidThrough: null,
+    versions: [],
+    versionsTruncated: false,
+    events: [],
+    eventsTruncated: false,
+    ...overrides,
+  };
 }
 
 describe("Task 14 page authorization boundaries", () => {
@@ -238,6 +280,35 @@ describe("Task 14 page validation and operations rendering", () => {
     },
   );
 
+  it.each([
+    [
+      "job",
+      () => JobsPage({ searchParams: Promise.resolve({ cursor: "" }) }),
+      mocks.readJobsPage,
+      "Review the job filters and try again.",
+    ],
+    [
+      "scan",
+      () => ScansPage({ searchParams: Promise.resolve({ cursor: "" }) }),
+      mocks.readScanRuns,
+      "The requested history page is invalid.",
+    ],
+    [
+      "notification",
+      () => NotificationsPage({ searchParams: Promise.resolve({ cursor: "" }) }),
+      mocks.readNotifications,
+      "The requested history page is invalid.",
+    ],
+  ] as const)(
+    "rejects an explicitly empty %s cursor before runtime composition",
+    async (_name, invoke, read, message) => {
+      const html = renderToStaticMarkup(await invoke());
+      expect(html).toContain(message);
+      expect(html).toContain('role="alert"');
+      expect(read).not.toHaveBeenCalled();
+    },
+  );
+
   it("renders useful empty states with one h1 on each list page", async () => {
     for (const element of [
       await JobsPage({ searchParams: Promise.resolve({}) }),
@@ -248,6 +319,34 @@ describe("Task 14 page validation and operations rendering", () => {
       expect(html.match(/<h1/g)).toHaveLength(1);
       expect(html).toMatch(/No jobs match|No scan runs|No notifications/);
     }
+  });
+
+  it("renders an excluded goal-company job as excluded while retaining company context", async () => {
+    mocks.readJobDetail.mockResolvedValueOnce(
+      jobDetail({
+        matchCategory: "excluded",
+        matchReasons: ["excluded:contract"],
+      }),
+    );
+
+    const html = renderToStaticMarkup(
+      await JobDetailPage({ params: Promise.resolve({ jobId: JOB_ID }) }),
+    );
+    expect(html).toContain("Goal company");
+    expect(html).toContain("<dt>Match</dt><dd>Excluded</dd>");
+    expect(html).not.toContain("<dt>Match</dt><dd>Goal company</dd>");
+  });
+
+  it("renders an oversized application URL as unavailable at the job-detail boundary", async () => {
+    const prefix = "https://careers.example.com/";
+    const oversized = prefix + "x".repeat(2_049 - prefix.length);
+    mocks.readJobDetail.mockResolvedValueOnce(jobDetail({ applicationUrl: oversized }));
+
+    const html = renderToStaticMarkup(
+      await JobDetailPage({ params: Promise.resolve({ jobId: JOB_ID }) }),
+    );
+    expect(html).toContain("Application link unavailable");
+    expect(html).not.toContain(`href="${oversized}"`);
   });
 
   it("visibly distinguishes notification states and meaningful retry timing", async () => {
@@ -355,6 +454,7 @@ describe("Task 14 page validation and operations rendering", () => {
           durationMs: 45_000,
           observedCount: 2,
           diagnostics: [{ category: "pagination_incomplete", message: "Stopped after page 2." }],
+          diagnosticsTruncated: true,
         },
       ],
     });
@@ -370,6 +470,7 @@ describe("Task 14 page validation and operations rendering", () => {
     expect(html).toContain("45.0 s");
     expect(html).toContain("pagination incomplete");
     expect(html).toContain("Stopped after page 2.");
+    expect(html).toContain("More valid diagnostics were recorded; only the first 100 are shown.");
     expect(html).toContain("Source outcomes for this scan");
   });
 });

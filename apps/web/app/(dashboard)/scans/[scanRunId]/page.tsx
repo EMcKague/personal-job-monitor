@@ -140,6 +140,7 @@ export default async function ScanDetailPage({
                   <td>
                     <DiagnosticList
                       diagnostics={outcome.diagnostics}
+                      diagnosticsTruncated={outcome.diagnosticsTruncated}
                       emptyMessage="No diagnostics recorded."
                     />
                   </td>

@@ -198,8 +198,31 @@ describe("dashboard request validation", () => {
     );
   });
 
+  it("distinguishes an absent cursor from an explicitly empty or non-string cursor", () => {
+    expect(parseJobSearchParams({}).filters.cursor).toBeUndefined();
+    expect(parseHistorySearchParams("scans", {})).toBeUndefined();
+    expect(parseHistorySearchParams("notifications", {})).toBeUndefined();
+
+    for (const input of [{ cursor: "" }, { cursor: null }, { cursor: [] }]) {
+      expect(() => parseJobSearchParams(input)).toThrow(DashboardValidationError);
+      expect(() => parseHistorySearchParams("scans", input)).toThrow(DashboardValidationError);
+      expect(() => parseHistorySearchParams("notifications", input)).toThrow(
+        DashboardValidationError,
+      );
+    }
+  });
+
   it("validates every exported query again before touching its database argument", async () => {
     const noDatabase = undefined as unknown as Database;
+    const obsoleteLossyCursor = Buffer.from(
+      JSON.stringify({
+        v: 1,
+        kind: "jobs",
+        at: "2026-08-27T12:00:00.123Z",
+        id: "00000000-0000-4000-8000-000000000001",
+      }),
+      "utf8",
+    ).toString("base64url");
     const invalidFilters: JobFilters[] = [
       { companyKind: "enterprise" as never },
       { active: "true" as never },
@@ -211,6 +234,7 @@ describe("dashboard request validation", () => {
         firstSeenTo: new Date("2026-08-27T00:00:00.000Z"),
       },
       { query: "x".repeat(121) },
+      { cursor: obsoleteLossyCursor },
       { query: "safe", unexpected: true } as never,
     ];
     for (const filters of invalidFilters) {
@@ -357,6 +381,149 @@ describe("dashboard job list", () => {
     const combined = [...first.items, ...second.items].map(({ id }) => id);
     expect(new Set(combined)).toEqual(new Set(originalIds));
     expect(combined).not.toContain(inserted.id);
+  });
+
+  it("keeps PostgreSQL microseconds losslessly across a job page boundary", async () => {
+    const { company, source } = await seedCompanySource("Precise job pagination");
+    for (let sequence = 1; sequence <= 49; sequence += 1) {
+      await seedJob({
+        sourceId: source.id,
+        companyId: company.id,
+        sequence,
+        firstSeenAt: new Date("2026-08-21T12:00:00.000Z"),
+      });
+    }
+    const later = await seedJob({
+      sourceId: source.id,
+      companyId: company.id,
+      sequence: 50,
+      firstSeenAt: new Date("2026-08-20T12:00:00.123Z"),
+    });
+    const earlier = await seedJob({
+      sourceId: source.id,
+      companyId: company.id,
+      sequence: 51,
+      firstSeenAt: new Date("2026-08-20T12:00:00.123Z"),
+    });
+    await testDb.$client`
+      update jobs
+      set first_seen_at = case id
+        when ${later.id}::uuid then '2026-08-20 12:00:00.123900+00'::timestamptz
+        when ${earlier.id}::uuid then '2026-08-20 12:00:00.123800+00'::timestamptz
+      end
+      where id in (${later.id}::uuid, ${earlier.id}::uuid)
+    `;
+
+    const first = await listDashboardJobs(testDb, {});
+    expect(first.items.at(-1)?.id).toBe(later.id);
+    const second = await listDashboardJobs(testDb, { cursor: first.nextCursor! });
+    expect(second.items.map(({ id }) => id)).toEqual([earlier.id]);
+  });
+
+  it("matches every legacy value normalized as unknown while keeping known seniority exact", async () => {
+    const { company, source } = await seedCompanySource("Legacy seniority");
+    const literalUnknown = await seedJob({
+      sourceId: source.id,
+      companyId: company.id,
+      sequence: 1,
+      seniority: "unknown",
+    });
+    const nullLegacy = await seedJob({
+      sourceId: source.id,
+      companyId: company.id,
+      sequence: 2,
+    });
+    const emptyLegacy = await seedJob({
+      sourceId: source.id,
+      companyId: company.id,
+      sequence: 3,
+    });
+    const unrecognizedLegacy = await seedJob({
+      sourceId: source.id,
+      companyId: company.id,
+      sequence: 4,
+    });
+    const known = await seedJob({
+      sourceId: source.id,
+      companyId: company.id,
+      sequence: 5,
+      seniority: "mid",
+    });
+    await testDb.$client`
+      update jobs
+      set seniority = case id
+        when ${nullLegacy.id}::uuid then null
+        when ${emptyLegacy.id}::uuid then ''
+        when ${unrecognizedLegacy.id}::uuid then 'director'
+        else seniority
+      end
+      where id in (
+        ${nullLegacy.id}::uuid,
+        ${emptyLegacy.id}::uuid,
+        ${unrecognizedLegacy.id}::uuid
+      )
+    `;
+
+    const unknown = await listDashboardJobs(testDb, { seniority: "unknown" });
+    expect(new Set(unknown.items.map(({ id }) => id))).toEqual(
+      new Set([literalUnknown.id, nullLegacy.id, emptyLegacy.id, unrecognizedLegacy.id]),
+    );
+    expect(unknown.items.every((item) => item.seniority === "unknown")).toBe(true);
+    expect(
+      (await listDashboardJobs(testDb, { seniority: "mid" })).items.map(({ id }) => id),
+    ).toEqual([known.id]);
+  });
+
+  it("keeps only credential-free HTTPS application URLs whose originals are at most 2048 code units", async () => {
+    const { company, source } = await seedCompanySource("Canonical URL bounds");
+    const prefix = "https://careers.example.com/";
+    const exact = prefix + "a".repeat(2_048 - prefix.length);
+    const oversizedAscii = prefix + "b".repeat(2_049 - prefix.length);
+    const oversizedCodeUnits = prefix + "😀" + "c".repeat(2_049 - prefix.length - 2);
+    expect(exact.length).toBe(2_048);
+    expect(oversizedAscii.length).toBe(2_049);
+    expect(oversizedCodeUnits.length).toBe(2_049);
+
+    const fixtures = await Promise.all([
+      seedJob({
+        sourceId: source.id,
+        companyId: company.id,
+        sequence: 1,
+        canonicalUrl: exact,
+      }),
+      seedJob({
+        sourceId: source.id,
+        companyId: company.id,
+        sequence: 2,
+        canonicalUrl: oversizedAscii,
+      }),
+      seedJob({
+        sourceId: source.id,
+        companyId: company.id,
+        sequence: 3,
+        canonicalUrl: oversizedCodeUnits,
+      }),
+      seedJob({
+        sourceId: source.id,
+        companyId: company.id,
+        sequence: 4,
+        canonicalUrl: "http://unsafe.example.com/apply",
+      }),
+    ]);
+    const expected = new Map([
+      [fixtures[0]!.id, exact],
+      [fixtures[1]!.id, null],
+      [fixtures[2]!.id, null],
+      [fixtures[3]!.id, null],
+    ]);
+
+    const list = await listDashboardJobs(testDb, {});
+    for (const item of list.items) {
+      expect(item.applicationUrl, item.id).toBe(expected.get(item.id));
+      expect((await getDashboardJob(testDb, item.id))?.applicationUrl, item.id).toBe(
+        expected.get(item.id),
+      );
+    }
   });
 
   it("keeps archived company/source history queryable and available as company options", async () => {
@@ -511,6 +678,29 @@ describe("dashboard job detail", () => {
 });
 
 describe("scan history", () => {
+  it("limits candidate run IDs before aggregating their durable outcomes", async () => {
+    let emittedSql = "";
+    const shapeDatabase = {
+      $client(strings: TemplateStringsArray) {
+        emittedSql = Array.from(strings).join("?");
+        return Promise.resolve([]);
+      },
+    } as unknown as Database;
+
+    await expect(listScanRuns(shapeDatabase)).resolves.toEqual({ items: [], nextCursor: null });
+
+    const normalized = emittedSql.replace(/\s+/g, " ").trim().toLowerCase();
+    const selectedRunsAt = normalized.indexOf("with selected_runs as materialized");
+    const selectedLimitAt = normalized.indexOf("limit ?", selectedRunsAt);
+    const outcomeCountsAt = normalized.indexOf("outcome_counts as", selectedLimitAt);
+    expect(selectedRunsAt).toBe(0);
+    expect(selectedLimitAt).toBeGreaterThan(selectedRunsAt);
+    expect(outcomeCountsAt).toBeGreaterThan(selectedLimitAt);
+    expect(normalized).toContain(
+      "from source_scans ss inner join selected_runs selected on selected.id = ss.scan_run_id",
+    );
+  });
+
   it("shows complete/incomplete outcomes, valid diagnostics, and a derived missing count", async () => {
     const complete = await seedCompanySource("Complete source");
     const incomplete = await seedCompanySource("Incomplete source");
@@ -520,7 +710,7 @@ describe("scan history", () => {
       status: "partial",
       trigger: "manual",
       expectedSources: 3,
-      completedSources: 2,
+      completedSources: 0,
       summary: { sourcesSucceeded: 1, sourcesFailed: 2 },
     });
     await recordSourceScan(testDb, {
@@ -563,7 +753,7 @@ describe("scan history", () => {
       expectedSources: 3,
       completedSources: 2,
       sourcesSucceeded: 1,
-      sourcesFailed: 2,
+      sourcesFailed: 1,
     });
     const detail = await getScanRunDetail(testDb, run.id);
     expect(detail?.outcomes).toHaveLength(2);
@@ -576,6 +766,165 @@ describe("scan history", () => {
       { category: "pagination_incomplete", message: "Stopped after page 2." },
     ]);
     expect(JSON.stringify(detail)).not.toContain("Do not render");
+  });
+
+  it("derives running progress from durable outcomes without treating missing sources as failed", async () => {
+    const complete = await seedCompanySource("Running complete source");
+    const run = await seedRun({
+      sequence: 1,
+      status: "running",
+      expectedSources: 3,
+      completedSources: 0,
+      summary: { sourcesSucceeded: 2, sourcesFailed: 1 },
+    });
+    await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: complete.source.id,
+      adapterType: "static-html",
+      startedAt: run.startedAt,
+      finishedAt: new Date(run.startedAt.getTime() + 1_000),
+      durationMs: 1_000,
+      observedCount: 1,
+      complete: true,
+      status: "healthy",
+      diagnostics: [],
+    });
+
+    const listItem = (await listScanRuns(testDb)).items[0];
+    expect(listItem).toMatchObject({
+      id: run.id,
+      expectedSources: 3,
+      completedSources: 1,
+      sourcesSucceeded: 1,
+      sourcesFailed: 0,
+    });
+    const detail = await getScanRunDetail(testDb, run.id);
+    expect(detail).toMatchObject({
+      expectedSources: 3,
+      completedSources: 1,
+      sourcesSucceeded: 1,
+      sourcesFailed: 0,
+      missingOutcomeCount: 2,
+    });
+  });
+
+  it("reconciles malformed or contradictory terminal summaries with durable outcomes", async () => {
+    const complete = await seedCompanySource("Legacy complete source");
+    const incomplete = await seedCompanySource("Legacy incomplete source");
+    const malformed = await seedRun({
+      sequence: 1,
+      status: "partial",
+      expectedSources: 3,
+      completedSources: 99,
+      summary: { sourcesSucceeded: "one", sourcesFailed: -2 },
+    });
+    for (const [sourceId, completeOutcome, status] of [
+      [complete.source.id, true, "healthy"],
+      [incomplete.source.id, false, "warning"],
+    ] as const) {
+      await recordSourceScan(testDb, {
+        scanRunId: malformed.id,
+        sourceId,
+        adapterType: "static-html",
+        startedAt: malformed.startedAt,
+        finishedAt: new Date(malformed.startedAt.getTime() + 1_000),
+        durationMs: 1_000,
+        observedCount: 1,
+        complete: completeOutcome,
+        status,
+        diagnostics: [],
+      });
+    }
+    const terminalMissing = await seedRun({
+      sequence: 2,
+      status: "failed",
+      expectedSources: 3,
+      completedSources: 3,
+      summary: { sourcesSucceeded: 0, sourcesFailed: 3 },
+    });
+    const coherentZero = await seedRun({
+      sequence: 3,
+      status: "complete",
+      expectedSources: 0,
+      completedSources: 7,
+      summary: { sourcesSucceeded: 0, sourcesFailed: 0 },
+    });
+
+    const byId = new Map((await listScanRuns(testDb)).items.map((item) => [item.id, item]));
+    expect(byId.get(malformed.id)).toMatchObject({
+      completedSources: 2,
+      sourcesSucceeded: 1,
+      sourcesFailed: 1,
+    });
+    expect(byId.get(terminalMissing.id)).toMatchObject({
+      completedSources: 0,
+      sourcesSucceeded: 0,
+      sourcesFailed: 0,
+    });
+    expect(byId.get(coherentZero.id)).toMatchObject({
+      completedSources: 0,
+      sourcesSucceeded: 0,
+      sourcesFailed: 0,
+    });
+    await expect(getScanRunDetail(testDb, malformed.id)).resolves.toMatchObject({
+      completedSources: 2,
+      sourcesSucceeded: 1,
+      sourcesFailed: 1,
+      missingOutcomeCount: 1,
+    });
+    await expect(getScanRunDetail(testDb, terminalMissing.id)).resolves.toMatchObject({
+      completedSources: 0,
+      sourcesSucceeded: 0,
+      sourcesFailed: 0,
+      missingOutcomeCount: 3,
+    });
+    await expect(getScanRunDetail(testDb, coherentZero.id)).resolves.toMatchObject({
+      completedSources: 0,
+      sourcesSucceeded: 0,
+      sourcesFailed: 0,
+      missingOutcomeCount: 0,
+    });
+  });
+
+  it("filters malformed diagnostics before applying the display cap and reports truncation", async () => {
+    const source = await seedCompanySource("Diagnostic cap source");
+    const run = await seedRun({ sequence: 1, expectedSources: 1, completedSources: 1 });
+    const malformedPrefix = Array.from({ length: 120 }, (_, index) => ({
+      category: "not_valid",
+      message: `Malformed ${index + 1}`,
+      retryable: false,
+    }));
+    const valid = Array.from({ length: 101 }, (_, index) => ({
+      category: "pagination_incomplete" as const,
+      message: `Valid diagnostic ${index + 1}`,
+      retryable: true,
+    }));
+    await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: source.source.id,
+      adapterType: "static-html",
+      startedAt: run.startedAt,
+      finishedAt: run.finishedAt!,
+      durationMs: 60_000,
+      observedCount: 1,
+      complete: true,
+      status: "healthy",
+      diagnostics: [...malformedPrefix, ...valid] as never,
+    });
+
+    const detail = await getScanRunDetail(testDb, run.id);
+    expect(detail?.outcomes[0]?.diagnostics).toHaveLength(100);
+    expect(detail?.outcomes[0]?.diagnostics[0]).toEqual({
+      category: "pagination_incomplete",
+      message: "Valid diagnostic 1",
+    });
+    expect(detail?.outcomes[0]?.diagnostics.at(-1)).toEqual({
+      category: "pagination_incomplete",
+      message: "Valid diagnostic 100",
+    });
+    expect(detail?.outcomes[0]).toMatchObject({ diagnosticsTruncated: true });
+    expect(JSON.stringify(detail)).not.toContain("Malformed 1");
+    expect(JSON.stringify(detail)).not.toContain("Valid diagnostic 101");
   });
 
   it("paginates tied started timestamps without duplicates after an intervening insert", async () => {
@@ -600,6 +949,42 @@ describe("scan history", () => {
     expect(second.items).toHaveLength(2);
     expect(new Set(combined)).toEqual(new Set(originalIds));
     expect(combined).not.toContain(inserted.id);
+  });
+
+  it("keeps PostgreSQL microseconds losslessly across a scan page boundary", async () => {
+    for (let sequence = 1; sequence <= 49; sequence += 1) {
+      await seedRun({
+        sequence,
+        startedAt: new Date("2026-08-21T12:00:00.000Z"),
+        expectedSources: 0,
+        completedSources: 0,
+      });
+    }
+    const later = await seedRun({
+      sequence: 50,
+      startedAt: new Date("2026-08-20T12:00:00.123Z"),
+      expectedSources: 0,
+      completedSources: 0,
+    });
+    const earlier = await seedRun({
+      sequence: 51,
+      startedAt: new Date("2026-08-20T12:00:00.123Z"),
+      expectedSources: 0,
+      completedSources: 0,
+    });
+    await testDb.$client`
+      update scan_runs
+      set started_at = case id
+        when ${later.id}::uuid then '2026-08-20 12:00:00.123900+00'::timestamptz
+        when ${earlier.id}::uuid then '2026-08-20 12:00:00.123800+00'::timestamptz
+      end
+      where id in (${later.id}::uuid, ${earlier.id}::uuid)
+    `;
+
+    const first = await listScanRuns(testDb);
+    expect(first.items.at(-1)?.id).toBe(later.id);
+    const second = await listScanRuns(testDb, first.nextCursor!);
+    expect(second.items.map(({ id }) => id)).toEqual([earlier.id]);
   });
 
   it("rejects a cursor issued for a different history kind", async () => {
@@ -718,5 +1103,38 @@ describe("notification history", () => {
     expect(second.items).toHaveLength(2);
     expect(new Set(combined)).toEqual(new Set(originalIds));
     expect(combined).not.toContain(inserted.id);
+  });
+
+  it("keeps PostgreSQL microseconds losslessly across a notification page boundary", async () => {
+    for (let sequence = 1; sequence <= 49; sequence += 1) {
+      await seedOutbox({
+        sequence,
+        status: "pending",
+        createdAt: new Date("2026-08-21T12:00:00.000Z"),
+      });
+    }
+    const later = await seedOutbox({
+      sequence: 50,
+      status: "pending",
+      createdAt: new Date("2026-08-20T12:00:00.123Z"),
+    });
+    const earlier = await seedOutbox({
+      sequence: 51,
+      status: "pending",
+      createdAt: new Date("2026-08-20T12:00:00.123Z"),
+    });
+    await testDb.$client`
+      update notification_outbox
+      set created_at = case id
+        when ${later.id}::uuid then '2026-08-20 12:00:00.123900+00'::timestamptz
+        when ${earlier.id}::uuid then '2026-08-20 12:00:00.123800+00'::timestamptz
+      end
+      where id in (${later.id}::uuid, ${earlier.id}::uuid)
+    `;
+
+    const first = await listNotifications(testDb);
+    expect(first.items.at(-1)?.id).toBe(later.id);
+    const second = await listNotifications(testDb, first.nextCursor!);
+    expect(second.items.map(({ id }) => id)).toEqual([earlier.id]);
   });
 });

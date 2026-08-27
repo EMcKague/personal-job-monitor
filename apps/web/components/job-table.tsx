@@ -5,7 +5,10 @@ function safeHttpsUrl(value: unknown): string | null {
   if (typeof value !== "string" || value.length > 2_048) return null;
   try {
     const url = new URL(value);
-    return url.protocol === "https:" && !url.username && !url.password ? url.toString() : null;
+    const normalized = url.toString();
+    return url.protocol === "https:" && !url.username && !url.password && normalized.length <= 2_048
+      ? normalized
+      : null;
   } catch {
     return null;
   }
@@ -20,8 +23,8 @@ function stringValues(value: unknown, limit = 20): string[] {
 }
 
 function matchLabel(job: DashboardJobView): string {
-  if (job.companyKind === "goal" || job.matchCategory === "goal") return "Goal company";
   if (job.matchCategory === "excluded") return "Excluded";
+  if (job.companyKind === "goal" || job.matchCategory === "goal") return "Goal company";
   return "Standard company";
 }
 

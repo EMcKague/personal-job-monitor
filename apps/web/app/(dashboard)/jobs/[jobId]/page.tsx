@@ -13,10 +13,13 @@ import type {
 } from "../../../../src/server/queries/dashboard";
 
 function safeHttpsUrl(value: string | null): string | null {
-  if (!value) return null;
+  if (!value || value.length > 2_048) return null;
   try {
     const url = new URL(value);
-    return url.protocol === "https:" && !url.username && !url.password ? url.toString() : null;
+    const normalized = url.toString();
+    return url.protocol === "https:" && !url.username && !url.password && normalized.length <= 2_048
+      ? normalized
+      : null;
   } catch {
     return null;
   }

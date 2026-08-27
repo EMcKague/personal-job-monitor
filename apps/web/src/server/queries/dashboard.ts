@@ -196,6 +196,7 @@ export type SourceScanOutcomeView = {
   durationMs: number;
   observedCount: number;
   diagnostics: DiagnosticView[];
+  diagnosticsTruncated: boolean;
 };
 
 export type ScanRunDetailView = ScanRunView & {
@@ -253,11 +254,24 @@ const jobFiltersSchema = z
     }
   });
 
+const exactTimestampSchema = z.string().superRefine((value, context) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{6})Z$/.exec(value);
+  if (!match) {
+    context.addIssue({ code: "custom", message: "invalid exact timestamp" });
+    return;
+  }
+  const millisecondTimestamp = `${value.slice(0, 23)}Z`;
+  const parsed = new Date(millisecondTimestamp);
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString() !== millisecondTimestamp) {
+    context.addIssue({ code: "custom", message: "invalid exact timestamp" });
+  }
+});
+
 const cursorSchema = z
   .object({
-    v: z.literal(1),
+    v: z.literal(2),
     kind: z.enum(["jobs", "scans", "notifications"]),
-    at: z.iso.datetime(),
+    at: exactTimestampSchema,
     id: z.uuid(),
   })
   .strict();
@@ -342,12 +356,14 @@ function diagnosticViews(value: unknown): DiagnosticView[] {
 }
 
 function safeApplicationUrl(value: unknown): string | null {
-  const text = boundedText(value, 2_048);
+  if (typeof value !== "string" || value.length > 2_048) return null;
+  const text = value.trim();
   if (!text) return null;
   try {
     const url = new URL(text);
     if (url.protocol !== "https:" || url.username || url.password) return null;
-    return url.toString();
+    const normalized = url.toString();
+    return normalized.length <= 2_048 ? normalized : null;
   } catch {
     return null;
   }
@@ -363,8 +379,14 @@ function seniority(value: unknown): DashboardSeniority {
     : "unknown";
 }
 
-function encodeCursor(kind: CursorKind, at: Date, id: string): string {
-  return Buffer.from(JSON.stringify({ v: 1, kind, at: at.toISOString(), id }), "utf8").toString(
+function exactSortKey(value: unknown): string {
+  const parsed = exactTimestampSchema.safeParse(value);
+  if (!parsed.success) throw new Error("Invalid persisted dashboard sort key");
+  return parsed.data;
+}
+
+function encodeCursor(kind: CursorKind, at: unknown, id: string): string {
+  return Buffer.from(JSON.stringify({ v: 2, kind, at: exactSortKey(at), id }), "utf8").toString(
     "base64url",
   );
 }
@@ -379,7 +401,9 @@ function decodeCursor(value: unknown, expectedKind: CursorKind): CursorValue {
     return invalid();
   }
   try {
-    const decoded = Buffer.from(value, "base64url").toString("utf8");
+    const buffer = Buffer.from(value, "base64url");
+    if (buffer.toString("base64url") !== value) return invalid();
+    const decoded = buffer.toString("utf8");
     if (Buffer.byteLength(decoded, "utf8") > MAX_CURSOR_LENGTH) return invalid();
     const parsed = cursorSchema.safeParse(JSON.parse(decoded));
     if (!parsed.success || parsed.data.kind !== expectedKind) return invalid();
@@ -536,6 +560,7 @@ export function parseJobSearchParams(input: unknown): {
   const requestedSeniority = inputString(record, "seniority", 16);
   const from = inputString(record, "from", 10);
   const to = inputString(record, "to", 10);
+  const cursorPresent = Object.prototype.hasOwnProperty.call(record, "cursor");
   const cursor = inputString(record, "cursor", MAX_CURSOR_LENGTH);
 
   if (companyId && !z.uuid().safeParse(companyId).success) return invalid();
@@ -560,7 +585,7 @@ export function parseJobSearchParams(input: unknown): {
     const toKey = Date.UTC(toParts.year, toParts.month - 1, toParts.day);
     if (fromKey > toKey) return invalid();
   }
-  if (cursor) decodeCursor(cursor, "jobs");
+  if (cursorPresent) decodeCursor(cursor, "jobs");
 
   const values: JobFilterValues = {
     query,
@@ -583,7 +608,7 @@ export function parseJobSearchParams(input: unknown): {
       ...(requestedSeniority ? { seniority: requestedSeniority } : {}),
       ...(firstSeenFrom ? { firstSeenFrom } : {}),
       ...(firstSeenTo ? { firstSeenTo } : {}),
-      ...(cursor ? { cursor } : {}),
+      ...(cursorPresent ? { cursor } : {}),
     },
   };
 }
@@ -594,8 +619,9 @@ export function parseHistorySearchParams(
 ): string | undefined {
   const record = inputRecord(input);
   if (Object.keys(record).some((key) => key !== "cursor")) return invalid();
+  const cursorPresent = Object.prototype.hasOwnProperty.call(record, "cursor");
   const cursor = inputString(record, "cursor", MAX_CURSOR_LENGTH);
-  if (!cursor) return undefined;
+  if (!cursorPresent) return undefined;
   decodeCursor(cursor, kind);
   return cursor;
 }
@@ -620,6 +646,8 @@ type JobRow = {
   lastSeenAt: Date | string;
   inactiveAt: Date | string | null;
 };
+
+type JobListRow = JobRow & { sortKey: unknown };
 
 function mapJob(row: JobRow): DashboardJobView {
   return {
@@ -658,7 +686,7 @@ export async function listDashboardJobs(db: Database, input: JobFilters): Promis
   const cursorAt = cursor?.at ?? null;
   const cursorId = cursor?.id ?? null;
 
-  const rows = await db.$client<JobRow[]>`
+  const rows = await db.$client<JobListRow[]>`
     select
       j.id,
       j.company_id as "companyId",
@@ -673,9 +701,16 @@ export async function listDashboardJobs(db: Database, input: JobFilters): Promis
       jsonb_path_query_array(j.match_reasons, '$[0 to 19]') as "matchReasons",
       jsonb_path_query_array(j.locations, '$[0 to 19]') as locations,
       j.remote_status as "remoteStatus",
-      left(j.canonical_url, 2048) as "canonicalUrl",
+      case
+        when length(j.canonical_url) <= 2048 then j.canonical_url
+        else null
+      end as "canonicalUrl",
       j.active,
       j.first_seen_at as "firstSeenAt",
+      to_char(
+        j.first_seen_at at time zone 'UTC',
+        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+      ) as "sortKey",
       j.last_seen_at as "lastSeenAt",
       j.inactive_at as "inactiveAt"
     from jobs j
@@ -692,7 +727,20 @@ export async function listDashboardJobs(db: Database, input: JobFilters): Promis
       and (${companyKind}::text is null or c.kind::text = ${companyKind}::text)
       and (${active}::boolean is null or j.active = ${active}::boolean)
       and (${titleFamily}::text is null or j.title_family = ${titleFamily}::text)
-      and (${requestedSeniority}::text is null or j.seniority = ${requestedSeniority}::text)
+      and (
+        ${requestedSeniority}::text is null
+        or (
+          ${requestedSeniority}::text <> 'unknown'
+          and j.seniority = ${requestedSeniority}::text
+        )
+        or (
+          ${requestedSeniority}::text = 'unknown'
+          and (
+            j.seniority is null
+            or j.seniority not in ('junior', 'mid', 'senior', 'staff', 'principal', 'lead')
+          )
+        )
+      )
       and (${from}::timestamptz is null or j.first_seen_at >= ${from}::timestamptz)
       and (${to}::timestamptz is null or j.first_seen_at < ${to}::timestamptz)
       and (
@@ -708,8 +756,7 @@ export async function listDashboardJobs(db: Database, input: JobFilters): Promis
   const last = selected.at(-1);
   return {
     items: selected.map(mapJob),
-    nextCursor:
-      hasNextPage && last ? encodeCursor("jobs", requiredDate(last.firstSeenAt), last.id) : null,
+    nextCursor: hasNextPage && last ? encodeCursor("jobs", last.sortKey, last.id) : null,
   };
 }
 
@@ -813,7 +860,10 @@ export async function getDashboardJob(
       jsonb_path_query_array(j.match_reasons, '$[0 to 19]') as "matchReasons",
       jsonb_path_query_array(j.locations, '$[0 to 19]') as locations,
       j.remote_status as "remoteStatus",
-      left(j.canonical_url, 2048) as "canonicalUrl",
+      case
+        when length(j.canonical_url) <= 2048 then j.canonical_url
+        else null
+      end as "canonicalUrl",
       j.active,
       j.first_seen_at as "firstSeenAt",
       j.last_seen_at as "lastSeenAt",
@@ -926,20 +976,27 @@ type ScanRow = {
   explicitFailed: unknown;
   completeOutcomes: unknown;
   totalOutcomes: unknown;
+  sortKey: unknown;
 };
 
 function mapScanRun(row: ScanRow): ScanRunView {
   const expectedSources = nonnegativeInteger(row.expectedSources);
-  const completedSources = nonnegativeInteger(row.completedSources);
-  const fallbackSucceeded = Math.min(nonnegativeInteger(row.completeOutcomes), expectedSources);
-  const sourcesSucceeded =
-    row.explicitSucceeded === null
-      ? fallbackSucceeded
-      : Math.min(nonnegativeInteger(row.explicitSucceeded), expectedSources);
-  const sourcesFailed =
-    row.explicitFailed === null
-      ? Math.max(0, expectedSources - sourcesSucceeded)
-      : Math.min(nonnegativeInteger(row.explicitFailed), expectedSources);
+  const completedSources = nonnegativeInteger(row.totalOutcomes);
+  const durableSucceeded = Math.min(nonnegativeInteger(row.completeOutcomes), completedSources);
+  const durableFailed = completedSources - durableSucceeded;
+  const explicitSucceeded =
+    row.explicitSucceeded === null ? null : nonnegativeInteger(row.explicitSucceeded);
+  const explicitFailed =
+    row.explicitFailed === null ? null : nonnegativeInteger(row.explicitFailed);
+  const coherentTerminalSummary =
+    row.status !== "running" &&
+    explicitSucceeded !== null &&
+    explicitFailed !== null &&
+    completedSources <= expectedSources &&
+    explicitSucceeded === durableSucceeded &&
+    explicitFailed === durableFailed;
+  const sourcesSucceeded = coherentTerminalSummary ? explicitSucceeded : durableSucceeded;
+  const sourcesFailed = coherentTerminalSummary ? explicitFailed : durableFailed;
   const startedAt = requiredDate(row.startedAt);
   const finishedAt = nullableDate(row.finishedAt);
   return {
@@ -966,13 +1023,26 @@ async function scanRows(
   const cursorAt = input.cursor?.at ?? null;
   const cursorId = input.cursor?.id ?? null;
   return db.$client<ScanRow[]>`
-    with outcome_counts as (
+    with selected_runs as materialized (
+      select sr.*
+      from scan_runs sr
+      where (${input.id}::uuid is null or sr.id = ${input.id}::uuid)
+        and (
+          ${cursorAt}::timestamptz is null
+          or sr.started_at < ${cursorAt}::timestamptz
+          or (sr.started_at = ${cursorAt}::timestamptz and sr.id < ${cursorId}::uuid)
+        )
+      order by sr.started_at desc, sr.id desc
+      limit ${input.limit}
+    ),
+    outcome_counts as (
       select
-        scan_run_id,
-        count(*)::int as total_outcomes,
-        count(*) filter (where complete)::int as complete_outcomes
-      from source_scans
-      group by scan_run_id
+        ss.scan_run_id,
+        count(distinct ss.source_id)::int as total_outcomes,
+        count(distinct ss.source_id) filter (where ss.complete)::int as complete_outcomes
+      from source_scans ss
+      inner join selected_runs selected on selected.id = ss.scan_run_id
+      group by ss.scan_run_id
     )
     select
       sr.id,
@@ -982,6 +1052,10 @@ async function scanRows(
       sr.local_date::text as "localDate",
       sr.status,
       sr.started_at as "startedAt",
+      to_char(
+        sr.started_at at time zone 'UTC',
+        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+      ) as "sortKey",
       sr.finished_at as "finishedAt",
       sr.expected_sources as "expectedSources",
       sr.completed_sources as "completedSources",
@@ -997,16 +1071,9 @@ async function scanRows(
       end as "explicitFailed",
       coalesce(oc.complete_outcomes, 0)::int as "completeOutcomes",
       coalesce(oc.total_outcomes, 0)::int as "totalOutcomes"
-    from scan_runs sr
+    from selected_runs sr
     left join outcome_counts oc on oc.scan_run_id = sr.id
-    where (${input.id}::uuid is null or sr.id = ${input.id}::uuid)
-      and (
-        ${cursorAt}::timestamptz is null
-        or sr.started_at < ${cursorAt}::timestamptz
-        or (sr.started_at = ${cursorAt}::timestamptz and sr.id < ${cursorId}::uuid)
-      )
     order by sr.started_at desc, sr.id desc
-    limit ${input.limit}
   `;
 }
 
@@ -1018,8 +1085,7 @@ export async function listScanRuns(db: Database, cursorValue?: string): Promise<
   const last = selected.at(-1);
   return {
     items: selected.map(mapScanRun),
-    nextCursor:
-      hasNextPage && last ? encodeCursor("scans", requiredDate(last.startedAt), last.id) : null,
+    nextCursor: hasNextPage && last ? encodeCursor("scans", last.sortKey, last.id) : null,
   };
 }
 
@@ -1036,6 +1102,7 @@ type OutcomeRow = {
   durationMs: unknown;
   observedCount: unknown;
   diagnostics: unknown;
+  diagnosticsTruncated: unknown;
   totalOutcomes: unknown;
 };
 
@@ -1060,11 +1127,55 @@ export async function getScanRunDetail(
       ss.finished_at as "finishedAt",
       ss.duration_ms as "durationMs",
       ss.observed_count as "observedCount",
-      jsonb_path_query_array(ss.diagnostics, '$[0 to 99]') as diagnostics,
+      diagnostic_summary.diagnostics,
+      diagnostic_summary.diagnostics_truncated as "diagnosticsTruncated",
       count(*) over ()::int as "totalOutcomes"
     from source_scans ss
     inner join sources s on s.id = ss.source_id
     inner join companies c on c.id = s.company_id
+    left join lateral (
+      select
+        coalesce(
+          jsonb_agg(valid.value order by valid.valid_position)
+            filter (where valid.valid_position <= 100),
+          '[]'::jsonb
+        ) as diagnostics,
+        count(*) > 100 as diagnostics_truncated
+      from (
+        select
+          entry.value,
+          row_number() over (order by entry.ordinality) as valid_position
+        from jsonb_array_elements(
+          case
+            when jsonb_typeof(ss.diagnostics) = 'array' then ss.diagnostics
+            else '[]'::jsonb
+          end
+        ) with ordinality as entry(value, ordinality)
+        where jsonb_typeof(entry.value) = 'object'
+          and entry.value->>'category' in (
+            'network_timeout',
+            'rate_limited',
+            'http_error',
+            'markup_changed',
+            'zero_result_anomaly',
+            'pagination_incomplete',
+            'browser_blocked',
+            'captcha_detected',
+            'policy_disallowed',
+            'time_budget_exceeded',
+            'payload_invalid',
+            'ingestion_unauthorized',
+            'qualification_parse_warning',
+            'email_delivery_failed',
+            'unexpected_error'
+          )
+          and jsonb_typeof(entry.value->'message') = 'string'
+          and length(entry.value->>'message') between 1 and 2000
+          and jsonb_typeof(entry.value->'retryable') = 'boolean'
+        order by entry.ordinality
+        limit 101
+      ) valid
+    ) diagnostic_summary on true
     where ss.scan_run_id = ${scanRunId}::uuid
     order by lower(c.name), lower(s.name), ss.id
     limit ${SOURCE_OUTCOME_LIMIT + 1}
@@ -1088,6 +1199,7 @@ export async function getScanRunDetail(
       durationMs: nonnegativeInteger(row.durationMs),
       observedCount: nonnegativeInteger(row.observedCount),
       diagnostics: diagnosticViews(row.diagnostics),
+      diagnosticsTruncated: row.diagnosticsTruncated === true,
     })),
     outcomesTruncated: totalOutcomes > SOURCE_OUTCOME_LIMIT,
     missingOutcomeCount: Math.max(0, view.expectedSources - totalOutcomes),
@@ -1112,6 +1224,7 @@ type NotificationRow = {
   digestJobIds: unknown;
   createdAt: unknown;
   sentAt: unknown;
+  sortKey: unknown;
 };
 
 function validUuid(value: unknown): string | null {
@@ -1179,6 +1292,10 @@ export async function listNotifications(
         || jsonb_path_query_array(o.payload, '$.inactivatedJobs[0 to 99].id')
       ) as "digestJobIds",
       o.created_at as "createdAt",
+      to_char(
+        o.created_at at time zone 'UTC',
+        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+      ) as "sortKey",
       n.sent_at as "sentAt"
     from notification_outbox o
     left join notifications n on n.outbox_id = o.id
@@ -1195,9 +1312,6 @@ export async function listNotifications(
   const last = selected.at(-1);
   return {
     items: selected.map(mapNotification),
-    nextCursor:
-      hasNextPage && last
-        ? encodeCursor("notifications", requiredDate(last.createdAt), last.id)
-        : null,
+    nextCursor: hasNextPage && last ? encodeCursor("notifications", last.sortKey, last.id) : null,
   };
 }

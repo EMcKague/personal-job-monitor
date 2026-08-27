@@ -152,6 +152,16 @@ describe("job table", () => {
     expect(screen.getByLabelText("Scrollable job history table")).toHaveAttribute("tabindex", "0");
   });
 
+  it("keeps an exclusion authoritative when the company is also a goal company", () => {
+    render(
+      <JobTable jobs={[job({ companyKind: "goal", matchCategory: "excluded" })]} nextHref={null} />,
+    );
+
+    const table = screen.getByRole("table", { name: "Job history" });
+    expect(within(table).getByText("Excluded")).toBeVisible();
+    expect(within(table).queryByText("Goal company")).not.toBeInTheDocument();
+  });
+
   it("shows inactive last-seen/inactive dates and allows only safe external application links", () => {
     render(
       <JobTable
@@ -307,5 +317,20 @@ describe("diagnostic list", () => {
     view.rerender(<DiagnosticList diagnostics={[]} emptyMessage="No diagnostics recorded." />);
     expect(screen.getByText("No diagnostics recorded.")).toBeVisible();
     expect(screen.queryByRole("list")).not.toBeInTheDocument();
+  });
+
+  it("announces when additional valid diagnostics were truncated", () => {
+    render(
+      <DiagnosticList
+        diagnostics={[{ category: "pagination_incomplete", message: "Visible warning" }]}
+        diagnosticsTruncated
+        emptyMessage="No diagnostics recorded."
+      />,
+    );
+
+    expect(screen.getByText("Visible warning")).toBeVisible();
+    expect(screen.getByRole("note")).toHaveTextContent(
+      "More valid diagnostics were recorded; only the first 100 are shown.",
+    );
   });
 });
