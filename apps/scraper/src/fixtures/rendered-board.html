@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Rendered careers fixture</title>
+  </head>
+  <body>
+    <main id="app">Loading careers…</main>
+    <script>
+      (() => {
+        const parameters = new URLSearchParams(location.search);
+        const mode = parameters.get("mode") ?? "board";
+        const page = Number(parameters.get("page") ?? "1");
+        const app = document.querySelector("#app");
+
+        setTimeout(() => {
+          if (location.pathname === "/job/web") {
+            app.innerHTML = `<h1>Web Developer</h1><section class="job-description"><p>Build accessible web experiences.</p></section>`;
+            return;
+          }
+          if (location.pathname === "/job/platform") {
+            app.innerHTML = `<h1>Platform Engineer</h1><section class="job-description"><p>Operate reliable cloud systems.</p></section>`;
+            return;
+          }
+          if (mode === "captcha") {
+            app.innerHTML = `<h1>Verify you are human</h1><div class="g-recaptcha" data-sitekey="fixture"></div>`;
+            return;
+          }
+          if (mode === "denied") {
+            app.innerHTML = `<h1>Access Denied</h1><p>Automated access is prohibited.</p>`;
+            return;
+          }
+          if (mode === "jsonld") {
+            app.innerHTML = `<article class="job-card"><h2 class="job-title">Misleading selector job</h2><a class="job-link" href="/wrong"></a></article>`;
+            const script = document.createElement("script");
+            script.type = "application/ld+json";
+            script.textContent = JSON.stringify({
+              "@type": "JobPosting",
+              identifier: "rendered-jsonld-1",
+              title: "Rendered JSON-LD Engineer",
+              url: `${location.origin}/job/jsonld`,
+              description: "<p>Rendered structured description.</p>",
+            });
+            document.head.append(script);
+            return;
+          }
+
+          window.open("/popup", "_blank");
+          navigator.serviceWorker?.register("/sw.js").catch(() => undefined);
+          try {
+            new WebSocket(`wss://${location.host}/socket`);
+          } catch {}
+
+          const dataImage = document.createElement("img");
+          dataImage.alt = "inline fixture";
+          dataImage.src = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+          app.append(dataImage);
+
+          if (mode === "probe-private") {
+            const image = document.createElement("img");
+            image.src = `https://private.test:${location.port}/private-resource.png`;
+            app.append(image);
+          }
+
+          if (mode === "endless") {
+            app.insertAdjacentHTML(
+              "beforeend",
+              `<article class="job-card"><h2 class="job-title">Page ${page} Engineer</h2><a class="job-link" href="/job/page-${page}"></a><span class="location">Remote</span><div class="job-description">Page ${page} description.</div></article><a class="next-page" href="/jobs?mode=endless&page=${page + 1}">Next</a>`,
+            );
+            return;
+          }
+
+          if (page === 1) {
+            const nextPage =
+              mode === "private-next"
+                ? `https://private.test:${location.port}/private-page`
+                : "/jobs?page=2";
+            app.insertAdjacentHTML(
+              "beforeend",
+              `<article class="job-card"><h2 class="job-title">Web Developer</h2><a class="job-link" href="/job/web"></a><span class="location">Denver, CO</span></article><a class="next-page" href="${nextPage}">Next</a>`,
+            );
+          } else {
+            app.insertAdjacentHTML(
+              "beforeend",
+              `<article class="job-card"><h2 class="job-title">Platform Engineer</h2><a class="job-link" href="/job/platform"></a><span class="location">Remote</span></article>`,
+            );
+          }
+        }, 10);
+      })();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,458 @@
+import { readFile } from "node:fs/promises";
+import { createServer, type Server } from "node:https";
+import type { AddressInfo } from "node:net";
+import { fileURLToPath } from "node:url";
+import { ScrapeResultSchema, type SourceAssignment } from "@job-monitor/core";
+import { chromium, type Browser, type BrowserContextOptions } from "playwright";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  scrapeBrowserSource,
+  scrapeBrowserSourceForTest,
+  scrapeBrowserSourceWithSignal,
+} from "./browser-adapter";
+
+const SOURCE_ID = "00000000-0000-4000-8000-000000000001";
+const RUN_ID = "10000000-0000-4000-8000-000000000001";
+
+const TEST_KEY = `-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC3komWnPUNCeE0
+eo7tw85O7ElxlB3NCk3+dLRqNQQVDHTv6ykoMvlNwEug33BvKNvGgB37OK3vqGyg
+yWTe3D8tmVSmwc4+zU+/48yaJVlFKLRSqhz1+kPqfoBF+luDS0xsGKnA4OePiYDq
+ugIe/ofPq6ACxC+EoT2CAn1QCBjna+7zku7/gw+V+3lTsr+JA61M9lVfYw1Q5l8N
+/uVKDebglm4VFm9ME+aM8jAomrpnsQdOs3jHWOZOcyn6jbyF1qZlnVjX/LFwu1na
+AO4DMG0VZoGH3owBRXGwMAsBehOV4+aYKponBzWn1Uhn+O5pSgG01MoekWSyzsoN
+SAh9TrwfAgMBAAECggEAAc5HqCBPN1uUH0VapTiDbv0oIMFLe9UQt77Vbg/KFl7r
+R2bS1tyDbNLQbjMNcX0MPqX+yVieoOuoTJ5d6H5bWYsfBrwdZv0mmnDoyA5w9Uk+
+YQUnSuXogBVXhZtDJN9zlwqMBwUYUB62wLH0ci/EJx/mUMXFW6cpRn4qaptTYm3x
+jOf5ApUQxL35tMPOuAb4nuBXBXqyK3Jj/xn6pYtlhhHl0BZUmNONQY/MUNnjn/aB
+RMQgxEncp/5WS1OnvN/UjRBUUW8s9kxtOgSY0iHLZy4MWntgH/jzUWSrieWKaVBB
+utNmxo0zlraSUCpEV3vkDHRHH9vEAZZzc2U+DguXuQKBgQDfKsEGGIex7QDDGQsa
+XFChfR/UbAbSLZd41VhpRCHumUa6NaXATVhmGaQ7FeehZ5EeYpYVVI6h9euF6UZz
+q+HHA9SbNunMaRaz5d5SpdTTGTKweSweeKgMYdruSs5zKHxPKAb2Y4oRteQw1tBP
+SzxRUGHBbQHNZAwiFULj3w2n3QKBgQDSlINhq07a4qTjXOs6wUHOm8EqJ1VRZeSm
+oikaISlJQoGDZrrDoSIkZ/UzCEMN+OjT+Z4O9KUi97x/z6J62ZaHQLa8U0TuIjSV
+7M2pGcQUWT7Zwfl1Lbahi0SGUpYoDc3yHjCh1BzH6oovn9vwhpaKDgHCQhWDjQCa
+j2+DWK4SKwKBgQDDj52yj9BpdLzUOp/mK7tkqFc6OKgJinZQJvTg2hm6EotOJjDn
+wV+TqSintlxSroUW0WGfs4eCGhSYNoHMX3Tsh0jJ82cR/40rfGZEmplTm6M1zhmB
+Yk4w+5d0dg1QEMxOOU9Qno2hU3lx6uyEb/OddgkUDUglCmUvgN4q/Y3j6QKBgCdI
+sWHNFX7b/Sq1MOTbHK2wfM6iW9Y9jfRQGB7ZxNv33jVnOrw4GSh1hFaq2eeHYdf5
+nzTnCs+FK9MkJwmIAf7lYbGsTxWlp+24KX28YsnxBDqXZzQm/QUR+Aye54g9Wwgp
+/aSS73OUG4da6Srr0LWce1OEBINwEIbE72avannVAoGBAJmZuoxVBSm2QkpOXN5S
+aJ/EOSmX1fWTCZt/ikV6J+p6cioMk1j9HikDnNsJvgEtPoyrjSK8DxjCJ78Jaz8t
+nVKLLThjsN2QCR9f+f+ZEme5H3fKFtkQLBxIkMcGgSLoO4AWn7+W+4xwX3+hBQgU
+2CM+4NTxQcQieJaCqw/27KdP
+-----END PRIVATE KEY-----`;
+
+const TEST_CERT = `-----BEGIN CERTIFICATE-----
+MIIDNjCCAh6gAwIBAgIUa52YTYApFHmnNFaUuLpY/XWo52IwDQYJKoZIhvcNAQEL
+BQAwFzEVMBMGA1UEAwwMZml4dHVyZS50ZXN0MB4XDTI2MDgyNzA2MTAwNFoXDTI2
+MDgyOTA2MTAwNFowFzEVMBMGA1UEAwwMZml4dHVyZS50ZXN0MIIBIjANBgkqhkiG
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt5KJlpz1DQnhNHqO7cPOTuxJcZQdzQpN/nS0
+ajUEFQx07+spKDL5TcBLoN9wbyjbxoAd+zit76hsoMlk3tw/LZlUpsHOPs1Pv+PM
+miVZRSi0Uqoc9fpD6n6ARfpbg0tMbBipwODnj4mA6roCHv6Hz6ugAsQvhKE9ggJ9
+UAgY52vu85Lu/4MPlft5U7K/iQOtTPZVX2MNUOZfDf7lSg3m4JZuFRZvTBPmjPIw
+KJq6Z7EHTrN4x1jmTnMp+o28hdamZZ1Y1/yxcLtZ2gDuAzBtFWaBh96MAUVxsDAL
+AXoTlePmmCqaJwc1p9VIZ/juaUoBtNTKHpFkss7KDUgIfU68HwIDAQABo3oweDAd
+BgNVHQ4EFgQUcG+nDMSnrUauSgrl70+JDpMdM+MwHwYDVR0jBBgwFoAUcG+nDMSn
+rUauSgrl70+JDpMdM+MwDwYDVR0TAQH/BAUwAwEB/zAlBgNVHREEHjAcggxmaXh0
+dXJlLnRlc3SCDHByaXZhdGUudGVzdDANBgkqhkiG9w0BAQsFAAOCAQEAqFdQ7WEF
+qR3pzmSQJ0HHVzHR1DrClBvTXtEEyL0yM4UZwFAXftZKaAzroOcTdAd8sAdr+oHp
+k13u/pT4QKYhHHfP4B1HyZ2p0n/+nDQ3f/wPYArddp/tE1Z37+5NpXICoFvNhImK
+q3gUPrsyoimoZ3Js5jhbQ2TKgBKELeLzkCcmToWdVTY5rlq+hwYlBlB4Cjw8MwBU
+Aw5A+waFE/+Ax9C2SwIHGrVgqYBCGdy6C1TrO0XKeWvdFe5lA9qOR3zGZe558iJz
+TIRfl7/iN+WvH7QdGqdEniuos6UX9ljt1iDC0/KsD956OWzQvLZPzhFMBbmo2CNO
+aC761zjQf+ZEvg==
+-----END CERTIFICATE-----`;
+
+const selectors = {
+  itemSelector: ".job-card",
+  titleSelector: ".job-title",
+  urlSelector: "a.job-link",
+  locationSelector: ".location",
+  descriptionSelector: ".job-description",
+  nextPageSelector: "a.next-page",
+};
+
+let fixtureHtml = "";
+let fixtureServer: Server;
+let fixturePort = 0;
+let browser: Browser;
+const requests: string[] = [];
+let websocketUpgrades = 0;
+
+function fixtureUrl(path: string): string {
+  return `https://127.0.0.1:${fixturePort}${path}`;
+}
+
+function assignment(path: string, overrides: Partial<SourceAssignment> = {}): SourceAssignment {
+  return {
+    id: SOURCE_ID,
+    name: "Rendered careers",
+    url: fixtureUrl(path),
+    adapterType: "playwright",
+    adapterConfig: selectors,
+    leaseOwner: RUN_ID,
+    budgetMs: 240_000,
+    ...overrides,
+  };
+}
+
+function testResolve(hostname: string): Promise<string[]> {
+  if (hostname === "127.0.0.1") return Promise.resolve(["127.0.0.1"]);
+  if (hostname === "private.test") return Promise.resolve(["10.0.0.4"]);
+  return Promise.resolve([]);
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
+  let resolvePromise!: (value: T) => void;
+  const promise = new Promise<T>((resolve) => {
+    resolvePromise = resolve;
+  });
+  return { promise, resolve: resolvePromise };
+}
+
+beforeAll(async () => {
+  fixtureHtml = await readFile(
+    fileURLToPath(new URL("./fixtures/rendered-board.html", import.meta.url)),
+    "utf8",
+  );
+  fixtureServer = createServer({ key: TEST_KEY, cert: TEST_CERT }, (request, response) => {
+    const path = request.url ?? "/";
+    requests.push(`${request.headers.host ?? ""}${path}`);
+    if (path === "/redirect") {
+      response.writeHead(302, { location: fixtureUrl("/jobs") });
+      response.end();
+      return;
+    }
+    if (path === "/redirect-private") {
+      response.writeHead(302, {
+        location: `https://private.test:${fixturePort}/private-target`,
+      });
+      response.end();
+      return;
+    }
+    response.writeHead(path.includes("status=403") ? 403 : 200, {
+      "content-type": path.endsWith(".js") ? "application/javascript" : "text/html; charset=utf-8",
+    });
+    response.end(
+      path.endsWith(".js") ? "self.addEventListener('fetch', () => undefined);" : fixtureHtml,
+    );
+  });
+  fixtureServer.on("upgrade", (_request, socket) => {
+    websocketUpgrades += 1;
+    socket.destroy();
+  });
+  await new Promise<void>((resolve, reject) => {
+    fixtureServer.once("error", reject);
+    fixtureServer.listen(0, "127.0.0.1", () => resolve());
+  });
+  fixturePort = (fixtureServer.address() as AddressInfo).port;
+  browser = await chromium.launch({
+    headless: true,
+    args: ["--no-proxy-server", "--host-resolver-rules=MAP private.test 127.0.0.1"],
+  });
+}, 120_000);
+
+afterAll(async () => {
+  await browser?.close();
+  if (fixtureServer) {
+    await new Promise<void>((resolve, reject) =>
+      fixtureServer.close((error) => (error ? reject(error) : resolve())),
+    );
+  }
+});
+
+describe("rendered Playwright extraction", () => {
+  it("renders selector cards, follows an HTTPS redirect and pagination, and enriches descriptions", async () => {
+    requests.length = 0;
+    websocketUpgrades = 0;
+
+    const result = await scrapeBrowserSourceForTest(browser, assignment("/redirect"), {
+      resolve: testResolve,
+    });
+
+    expect(result).toMatchObject({
+      sourceId: SOURCE_ID,
+      adapterVersion: "playwright-v1",
+      complete: true,
+      emptyResultConfirmed: false,
+      diagnostics: [],
+      jobs: [
+        {
+          title: "Web Developer",
+          canonicalUrl: fixtureUrl("/job/web"),
+          descriptionText: "Build accessible web experiences.",
+        },
+        {
+          title: "Platform Engineer",
+          canonicalUrl: fixtureUrl("/job/platform"),
+          descriptionText: "Operate reliable cloud systems.",
+        },
+      ],
+    });
+    expect(requests.some((value) => value.endsWith("/job/web"))).toBe(true);
+    expect(requests.some((value) => value.endsWith("/job/platform"))).toBe(true);
+    expect(requests.some((value) => value.endsWith("/popup"))).toBe(false);
+    expect(requests.some((value) => value.endsWith("/sw.js"))).toBe(false);
+    expect(websocketUpgrades).toBe(0);
+    expect(ScrapeResultSchema.safeParse(result).success).toBe(true);
+  });
+
+  it("prefers JSON-LD inserted by client-side rendering over selector cards", async () => {
+    const result = await scrapeBrowserSourceForTest(browser, assignment("/jobs?mode=jsonld"), {
+      resolve: testResolve,
+    });
+
+    expect(result).toMatchObject({
+      complete: true,
+      jobs: [
+        {
+          sourceJobId: "rendered-jsonld-1",
+          title: "Rendered JSON-LD Engineer",
+          descriptionText: "Rendered structured description.",
+        },
+      ],
+    });
+  });
+
+  it.each([
+    ["captcha", "captcha_detected"],
+    ["denied", "policy_disallowed"],
+  ] as const)("returns a safe nonretryable %s result", async (mode, category) => {
+    const result = await scrapeBrowserSourceForTest(browser, assignment(`/jobs?mode=${mode}`), {
+      resolve: testResolve,
+    });
+
+    expect(result).toMatchObject({
+      complete: false,
+      emptyResultConfirmed: false,
+      jobs: [],
+      diagnostics: [{ category, retryable: false }],
+    });
+    expect(JSON.stringify(result.diagnostics)).not.toContain(fixtureHtml);
+  });
+
+  it("classifies rendered access-denied text before its HTTP status", async () => {
+    const result = await scrapeBrowserSourceForTest(
+      browser,
+      assignment("/jobs?mode=denied&status=403"),
+      { resolve: testResolve },
+    );
+
+    expect(result).toMatchObject({
+      complete: false,
+      diagnostics: [{ category: "policy_disallowed", retryable: false }],
+    });
+  });
+
+  it("aborts a subrequest that resolves privately and keeps the result incomplete", async () => {
+    requests.length = 0;
+
+    const result = await scrapeBrowserSourceForTest(
+      browser,
+      assignment("/jobs?mode=probe-private"),
+      { resolve: testResolve },
+    );
+
+    expect(result).toMatchObject({
+      complete: false,
+      emptyResultConfirmed: false,
+      diagnostics: [{ category: "policy_disallowed", retryable: false }],
+    });
+    expect(requests.some((value) => value.includes("private-resource.png"))).toBe(false);
+  });
+
+  it("validates a redirect destination before the private target is requested", async () => {
+    requests.length = 0;
+
+    const result = await scrapeBrowserSourceForTest(browser, assignment("/redirect-private"), {
+      resolve: testResolve,
+    });
+
+    expect(result).toMatchObject({
+      complete: false,
+      diagnostics: [{ category: "policy_disallowed", retryable: false }],
+    });
+    expect(requests.some((value) => value.includes("private-target"))).toBe(false);
+  });
+
+  it("stops detail work after a later pagination URL fails the public policy", async () => {
+    requests.length = 0;
+
+    const result = await scrapeBrowserSourceForTest(
+      browser,
+      assignment("/jobs?mode=private-next"),
+      { resolve: testResolve },
+    );
+
+    expect(result).toMatchObject({
+      complete: false,
+      diagnostics: [{ category: "policy_disallowed", retryable: false }],
+    });
+    expect(requests.some((value) => value.includes("private-page"))).toBe(false);
+    expect(requests.some((value) => value.endsWith("/job/web"))).toBe(false);
+  });
+
+  it("requests at most 25 rendered pagination pages", async () => {
+    requests.length = 0;
+
+    const result = await scrapeBrowserSourceForTest(
+      browser,
+      assignment("/jobs?mode=endless&page=1"),
+      { resolve: testResolve },
+    );
+
+    expect(result).toMatchObject({
+      complete: false,
+      emptyResultConfirmed: false,
+      diagnostics: [{ category: "pagination_incomplete", retryable: false }],
+    });
+    expect(result.jobs).toHaveLength(25);
+    expect(requests.filter((value) => value.includes("mode=endless"))).toHaveLength(25);
+  }, 20_000);
+
+  it("classifies an invalid selector configuration without navigating", async () => {
+    requests.length = 0;
+    const result = await scrapeBrowserSourceForTest(
+      browser,
+      assignment("/jobs", {
+        adapterConfig: {
+          itemSelector: "[",
+          titleSelector: ".job-title",
+          urlSelector: "a.job-link",
+        },
+      }),
+      { resolve: testResolve },
+    );
+
+    expect(result).toMatchObject({
+      complete: false,
+      diagnostics: [{ category: "payload_invalid", retryable: false }],
+    });
+    expect(requests).toEqual([]);
+  });
+});
+
+describe("production browser policy construction", () => {
+  it("rejects initial HTTP and ignores attempted loopback/TLS overrides before context creation", async () => {
+    let contextCount = 0;
+    const fakeBrowser = {
+      newContext: async () => {
+        contextCount += 1;
+        throw new Error("context must not be created");
+      },
+    } as unknown as Browser;
+    const insecure = {
+      ...assignment("/jobs"),
+      url: "http://127.0.0.1/jobs",
+    };
+    const privateSource = {
+      ...assignment("/jobs"),
+      url: "https://127.0.0.1/jobs",
+    };
+    const attemptedOverrides = {
+      resolve: async () => ["8.8.8.8"],
+      ignoreHTTPSErrors: true,
+    };
+
+    const insecureResult = await scrapeBrowserSource(fakeBrowser, insecure);
+    const privateResult = await (
+      scrapeBrowserSource as unknown as (
+        browser: Browser,
+        source: SourceAssignment,
+        options: unknown,
+      ) => ReturnType<typeof scrapeBrowserSource>
+    )(fakeBrowser, privateSource, attemptedOverrides);
+
+    expect(insecureResult.diagnostics).toMatchObject([
+      { category: "policy_disallowed", retryable: false },
+    ]);
+    expect(privateResult.diagnostics).toMatchObject([
+      { category: "policy_disallowed", retryable: false },
+    ]);
+    expect(contextCount).toBe(0);
+  });
+
+  it("hard-codes download, service-worker, and TLS protections in a production context", async () => {
+    const contextOptions: BrowserContextOptions[] = [];
+    const fakeContext = {
+      route: async () => undefined,
+      routeWebSocket: async () => undefined,
+      addInitScript: async () => undefined,
+      on: () => fakeContext,
+      newPage: async () => {
+        throw new Error("stop after policy construction");
+      },
+      close: async () => undefined,
+    };
+    const fakeBrowser = {
+      newContext: async (options: BrowserContextOptions) => {
+        contextOptions.push(options);
+        return fakeContext;
+      },
+    } as unknown as Browser;
+
+    await scrapeBrowserSource(fakeBrowser, {
+      ...assignment("/jobs"),
+      url: "https://8.8.8.8/jobs",
+    });
+
+    expect(contextOptions).toEqual([
+      expect.objectContaining({
+        acceptDownloads: false,
+        serviceWorkers: "block",
+        ignoreHTTPSErrors: false,
+      }),
+    ]);
+  });
+
+  it("closes an active production context as soon as the worker signal aborts", async () => {
+    const navigationStarted = deferred<void>();
+    const releaseNavigation = deferred<void>();
+    let closeCount = 0;
+    const fakePage = {
+      on: () => fakePage,
+      goto: async () => {
+        navigationStarted.resolve();
+        await releaseNavigation.promise;
+        return null;
+      },
+      locator: () => ({
+        first: () => ({ waitFor: async () => undefined }),
+      }),
+      url: () => "https://8.8.8.8/jobs",
+      content: async () => "<main></main>",
+    };
+    const fakeContext = {
+      route: async () => undefined,
+      routeWebSocket: async () => undefined,
+      addInitScript: async () => undefined,
+      newPage: async () => fakePage,
+      on: () => fakeContext,
+      close: async () => {
+        closeCount += 1;
+      },
+    };
+    const fakeBrowser = {
+      newContext: async () => fakeContext,
+    } as unknown as Browser;
+    const controller = new AbortController();
+    const pending = scrapeBrowserSourceWithSignal(
+      fakeBrowser,
+      { ...assignment("/jobs"), url: "https://8.8.8.8/jobs" },
+      controller.signal,
+    );
+    await navigationStarted.promise;
+
+    controller.abort();
+    for (let index = 0; index < 4; index += 1) await Promise.resolve();
+    const closedBeforeNavigationReleased = closeCount;
+    releaseNavigation.resolve();
+
+    await expect(pending).resolves.toMatchObject({
+      complete: false,
+      diagnostics: [{ category: "time_budget_exceeded", retryable: false }],
+    });
+    expect(closedBeforeNavigationReleased).toBe(1);
+  });
+});
