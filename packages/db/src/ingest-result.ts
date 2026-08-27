@@ -89,7 +89,12 @@ export type BrowserScrapeSettlement =
   | { outcome: "accepted"; sourceScan: SourceScan; summary: IngestSummary }
   | { outcome: "failed"; sourceScan: SourceScan };
 
-const browserTerminalFailureCode = "browser_ingestion_terminal_failure_v1";
+const browserTerminalFailureMarker = {
+  __jobMonitorInternal: {
+    type: "browser_ingestion_terminal_failure",
+    version: 1,
+  },
+} as const;
 const browserPolicyDiagnostics = new Set([
   "browser_blocked",
   "captcha_detected",
@@ -435,17 +440,27 @@ function browserSourceScanValues(
   };
 }
 
-function isBrowserTerminalFailure(sourceScan: SourceScan): boolean {
-  return sourceScan.diagnostics.some(
-    (diagnostic) =>
-      typeof diagnostic === "object" &&
-      diagnostic !== null &&
-      (("internalCode" in diagnostic && diagnostic.internalCode === browserTerminalFailureCode) ||
-        ("category" in diagnostic &&
-          diagnostic.category === "unexpected_error" &&
-          "message" in diagnostic &&
-          diagnostic.message === "Browser ingestion failed")),
+function isBrowserTerminalFailureMarker(diagnostic: unknown): boolean {
+  if (
+    typeof diagnostic !== "object" ||
+    diagnostic === null ||
+    !("__jobMonitorInternal" in diagnostic)
+  ) {
+    return false;
+  }
+  const marker = diagnostic.__jobMonitorInternal;
+  return (
+    typeof marker === "object" &&
+    marker !== null &&
+    "type" in marker &&
+    marker.type === browserTerminalFailureMarker.__jobMonitorInternal.type &&
+    "version" in marker &&
+    marker.version === browserTerminalFailureMarker.__jobMonitorInternal.version
   );
+}
+
+function isBrowserTerminalFailure(sourceScan: SourceScan): boolean {
+  return sourceScan.diagnostics.some(isBrowserTerminalFailureMarker);
 }
 
 async function durableIngestSummary(
@@ -660,8 +675,8 @@ export async function recordBrowserScrapeFailureInTransaction(
             category: "unexpected_error",
             message: "Browser ingestion failed",
             retryable: true,
-            internalCode: browserTerminalFailureCode,
           },
+          browserTerminalFailureMarker,
         ],
       }),
     )

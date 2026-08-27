@@ -594,6 +594,77 @@ describe("POST /api/internal/scraper/ingest", () => {
     });
   });
 
+  it("strips a forged reserved outcome marker from a public diagnostic", async () => {
+    const processBrowserResult = vi.fn(async () => ingestSummary);
+    const handler = createScraperIngestHandler(ingestDependencies({ processBrowserResult }));
+    const publicDiagnostic = {
+      category: "unexpected_error" as const,
+      message: "Browser ingestion failed",
+      retryable: true,
+    };
+    const result = {
+      ...scrapeResult(),
+      complete: false,
+      emptyResultConfirmed: false,
+      diagnostics: [
+        {
+          ...publicDiagnostic,
+          __jobMonitorInternal: {
+            type: "browser_ingestion_terminal_failure",
+            version: 1,
+          },
+        },
+      ],
+    };
+
+    const response = await handler(
+      post("/api/internal/scraper/ingest", {
+        scanRunId: RUN_ID,
+        sourceId: SOURCE_ID,
+        result,
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(processBrowserResult).toHaveBeenCalledWith(
+      expect.objectContaining({
+        result: expect.objectContaining({ diagnostics: [publicDiagnostic] }),
+      }),
+    );
+  });
+
+  it("rejects a standalone internal outcome marker at the public schema boundary", async () => {
+    const processBrowserResult = vi.fn(async () => ingestSummary);
+    const handler = createScraperIngestHandler(ingestDependencies({ processBrowserResult }));
+    const result = {
+      ...scrapeResult(),
+      complete: false,
+      emptyResultConfirmed: false,
+      diagnostics: [
+        {
+          __jobMonitorInternal: {
+            type: "browser_ingestion_terminal_failure",
+            version: 1,
+          },
+        },
+      ],
+    };
+
+    const response = await handler(
+      post("/api/internal/scraper/ingest", {
+        scanRunId: RUN_ID,
+        sourceId: SOURCE_ID,
+        result,
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    expect(await responseJson(response)).toEqual({
+      error: { code: "invalid_request", message: "Invalid request" },
+    });
+    expect(processBrowserResult).not.toHaveBeenCalled();
+  });
+
   it("maps an authoritative inactive-lease ingestion conflict to 409", async () => {
     const processBrowserResult = vi.fn(async () => {
       throw new BrowserIngestionConflictError("source_lease_inactive");

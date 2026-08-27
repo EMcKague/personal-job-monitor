@@ -24,11 +24,19 @@ import {
   notificationOutbox,
   sourceScans,
 } from "../../../../../packages/db/src/schema";
+import { createScraperIngestHandler } from "../http/routes";
 import { processBrowserScrapeResult, type BrowserIngestionOperations } from "./browser-ingestion";
 import { nextSourceHealth } from "./source-health";
 
 const observedAt = new Date("2026-08-26T12:00:03.000Z");
 const staleNow = new Date("2026-08-26T12:21:00.000Z");
+const scraperSecret = "browser-ingestion-test-secret-000000";
+const internalFailureMarker = {
+  __jobMonitorInternal: {
+    type: "browser_ingestion_terminal_failure",
+    version: 1,
+  },
+};
 
 beforeAll(applyMigrations);
 beforeEach(truncateAll);
@@ -144,6 +152,21 @@ function createPeerDatabase() {
   return createDatabase(url);
 }
 
+function ingestRequest(input: BrowserScrapeOutcomeInput): Request {
+  return new Request("https://monitor.example.com/api/internal/scraper/ingest", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${scraperSecret}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      scanRunId: input.scanRunId,
+      sourceId: input.sourceId,
+      result: input.result,
+    }),
+  });
+}
+
 async function waitForBlockedScanQuery(observer: ReturnType<typeof createDatabase>) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const [row] = await observer.$client<{ blocked: number }[]>`
@@ -250,6 +273,88 @@ describe("atomic browser scrape outcome", () => {
     });
   });
 
+  it("keeps a worker diagnostic matching failure prose accepted across sequential and concurrent HTTP replay", async () => {
+    const fixture = await browserFixture("Worker prose collision");
+    const result = scrapeResult(fixture.source.id, {
+      complete: false,
+      emptyResultConfirmed: false,
+      jobs: [],
+      diagnostics: [
+        {
+          category: "unexpected_error",
+          message: "Browser ingestion failed",
+          retryable: true,
+        },
+      ],
+    });
+    const input = outcomeInput(fixture, result);
+    const handler = createScraperIngestHandler({
+      secret: scraperSecret,
+      now: () => observedAt,
+      processBrowserResult: (accepted) => processBrowserScrapeResult(testDb, accepted),
+    });
+
+    const first = await handler(ingestRequest(input));
+    const sequential = await handler(ingestRequest(input));
+    const concurrent = await Promise.all([
+      handler(ingestRequest(input)),
+      handler(ingestRequest(input)),
+    ]);
+
+    const expected = {
+      accepted: true,
+      summary: {
+        discovered: 0,
+        updated: 0,
+        inactivated: 0,
+        reactivated: 0,
+        newApplyNowJobIds: [],
+        newGoalJobIds: [],
+      },
+    };
+    expect(first.status).toBe(200);
+    expect(sequential.status).toBe(200);
+    expect(concurrent.map(({ status }) => status)).toEqual([200, 200]);
+    expect(await first.json()).toEqual(expected);
+    expect(await sequential.json()).toEqual(expected);
+    await expect(Promise.all(concurrent.map((response) => response.json()))).resolves.toEqual([
+      expected,
+      expected,
+    ]);
+    expect(await testDb.$count(sourceScans)).toBe(1);
+    const [scan] = await testDb.select().from(sourceScans);
+    expect(scan?.diagnostics).toEqual(result.diagnostics);
+    const storedSource = await loadSource(fixture.source.id);
+    expect(storedSource).toMatchObject({
+      status: "warning",
+      consecutiveFailures: 1,
+      leaseOwner: null,
+    });
+  });
+
+  it("sanitizes a forged reserved marker from direct accepted input before durable replay", async () => {
+    const fixture = await browserFixture("Direct marker forgery");
+    const publicDiagnostic = {
+      category: "payload_invalid" as const,
+      message: "Adapter output was partial",
+      retryable: false,
+    };
+    const result = scrapeResult(fixture.source.id, {
+      complete: false,
+      emptyResultConfirmed: false,
+      jobs: [],
+      diagnostics: [{ ...publicDiagnostic, ...internalFailureMarker }],
+    } as Partial<ScrapeResult>);
+    const input = outcomeInput(fixture, result);
+
+    const first = await processBrowserScrapeResult(testDb, input);
+    const duplicate = await processBrowserScrapeResult(testDb, input);
+
+    expect(duplicate).toEqual(first);
+    const [scan] = await testDb.select().from(sourceScans);
+    expect(scan?.diagnostics).toEqual([publicDiagnostic]);
+  });
+
   it("rolls back accepted jobs on a health cleanup failure, then atomically records one terminal failure", async () => {
     const fixture = await browserFixture("Cleanup rollback");
     const operations: BrowserIngestionOperations = {
@@ -278,11 +383,12 @@ describe("atomic browser scrape outcome", () => {
       complete: false,
       status: "warning",
       diagnostics: [
-        expect.objectContaining({
+        {
           category: "unexpected_error",
           message: "Browser ingestion failed",
-          internalCode: "browser_ingestion_terminal_failure_v1",
-        }),
+          retryable: true,
+        },
+        internalFailureMarker,
       ],
     });
     expect(storedSource).toMatchObject({
