@@ -15,7 +15,14 @@ export type CliDependencies = {
 };
 
 const productionDependencies: CliDependencies = {
-  launchBrowser: () => chromium.launch({ headless: true }),
+  launchBrowser: () =>
+    chromium.launch({
+      headless: true,
+      args: [
+        "--disable-features=WebTransport,WebTransportDeveloperMode",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+      ],
+    }),
   createApiClient: createScraperApiClient,
   runScan: runBrowserScan,
   logError: (message) => console.error(message),

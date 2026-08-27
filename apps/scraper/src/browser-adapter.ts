@@ -3,7 +3,6 @@ import {
   ScrapeResultSchema,
   normalizeCanonicalJobUrl,
   type Diagnostic,
-  type ResolveHost,
   type ScrapedJob,
   type ScrapeResult,
   type SourceAssignment,
@@ -11,8 +10,7 @@ import {
 import type { Browser, BrowserContext, Page } from "playwright";
 import {
   createProductionRequestPolicy,
-  createTestLoopbackRequestPolicy,
-  type BrowserRequestPolicy,
+  type ProductionBrowserRequestPolicy,
 } from "./request-policy";
 
 export const BROWSER_ADAPTER_VERSION = "playwright-v1";
@@ -22,8 +20,7 @@ const NAVIGATION_TIMEOUT_MS = 30_000;
 const RENDER_WAIT_MS = 2_000;
 
 type AdapterOptions = {
-  policy: BrowserRequestPolicy;
-  ignoreHTTPSErrors: boolean;
+  policy: ProductionBrowserRequestPolicy;
   externalSignal?: AbortSignal;
 };
 
@@ -31,6 +28,13 @@ class AdapterFailure extends Error {
   constructor(readonly diagnostic: Diagnostic) {
     super(diagnostic.message);
     this.name = "AdapterFailure";
+  }
+}
+
+class BrowserInfrastructureFailure extends Error {
+  constructor(readonly original: unknown) {
+    super("Browser infrastructure failed");
+    this.name = "BrowserInfrastructureFailure";
   }
 }
 
@@ -150,6 +154,13 @@ function unexpectedFailure(error: unknown): Diagnostic {
   return diagnostic("unexpected_error", "The browser source failed unexpectedly.", true);
 }
 
+function isClosedBrowserFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : "";
+  return /(?:browser|target|page|context).*(?:closed|disconnected)|browser has been closed/i.test(
+    message,
+  );
+}
+
 function configurePage(page: Page): void {
   page.on("popup", (popup) => {
     void popup.close().catch(() => undefined);
@@ -157,6 +168,53 @@ function configurePage(page: Page): void {
   page.on("download", (download) => {
     void download.cancel().catch(() => undefined);
   });
+}
+
+function installBrowserEgressGuards(): void {
+  const scope = globalThis as typeof globalThis & Record<string, unknown>;
+  for (const name of [
+    "EventSource",
+    "RTCPeerConnection",
+    "SharedWorker",
+    "TCPSocket",
+    "UDPSocket",
+    "WebSocket",
+    "WebSocketStream",
+    "WebTransport",
+    "Worker",
+    "webkitRTCPeerConnection",
+  ]) {
+    try {
+      Object.defineProperty(scope, name, {
+        configurable: false,
+        enumerable: false,
+        value: undefined,
+        writable: false,
+      });
+    } catch {
+      // Chromium may omit an API entirely or expose an already-immutable property.
+    }
+  }
+  try {
+    Object.defineProperty(scope, "open", {
+      configurable: false,
+      enumerable: false,
+      value: () => null,
+      writable: false,
+    });
+  } catch {
+    // Popup events are also closed at the page/context boundaries.
+  }
+  try {
+    Object.defineProperty(Object.getPrototypeOf(navigator) as object, "sendBeacon", {
+      configurable: false,
+      enumerable: false,
+      value: () => false,
+      writable: false,
+    });
+  } catch {
+    // Non-document globals do not expose navigator; browser pages do.
+  }
 }
 
 async function waitForRenderedContent(
@@ -218,7 +276,7 @@ async function blockedPageDiagnostic(
 async function navigate(
   page: Page,
   url: string,
-  policy: BrowserRequestPolicy,
+  policy: ProductionBrowserRequestPolicy,
   config: StaticHtmlConfig | undefined,
   deadline: number,
   signal: AbortSignal,
@@ -240,7 +298,7 @@ async function enrichDescriptions(
   context: BrowserContext,
   jobs: ScrapedJob[],
   descriptionSelector: string | undefined,
-  policy: BrowserRequestPolicy,
+  policy: ProductionBrowserRequestPolicy,
   deadline: number,
   signal: AbortSignal,
 ): Promise<{ jobs: ScrapedJob[]; failure: Diagnostic | null }> {
@@ -319,6 +377,7 @@ async function enrichDescriptions(
           descriptionText: parsedDetail.descriptionText,
         };
       } catch (error) {
+        if (isClosedBrowserFailure(error)) throw error;
         if (policy.violated) return { jobs: enriched, failure: policyDiagnostic() };
         return { jobs: enriched, failure: unexpectedFailure(error) };
       }
@@ -379,15 +438,17 @@ async function runAdapter(
       );
     }
 
-    context = await browser.newContext({
-      acceptDownloads: false,
-      serviceWorkers: "block",
-      ignoreHTTPSErrors: options.ignoreHTTPSErrors,
-    });
+    try {
+      context = await browser.newContext({
+        acceptDownloads: false,
+        serviceWorkers: "block",
+        ignoreHTTPSErrors: false,
+      });
+    } catch (error) {
+      throw new BrowserInfrastructureFailure(error);
+    }
     await options.policy.install(context);
-    await context.addInitScript(() => {
-      window.open = () => null;
-    });
+    await context.addInitScript(installBrowserEgressGuards);
     const page = await context.newPage();
     configurePage(page);
     context.on("page", (createdPage) => {
@@ -481,12 +542,15 @@ async function runAdapter(
           break;
         }
       } catch (error) {
+        if (isClosedBrowserFailure(error)) throw error;
         if (options.policy.violated) {
           scrapeFailure = policyDiagnostic();
         } else {
           const failure = unexpectedFailure(error);
           scrapeFailure =
-            pageIndex === 0 || failure.category === "captcha_detected"
+            pageIndex === 0 ||
+            failure.category === "captcha_detected" ||
+            failure.category === "policy_disallowed"
               ? failure
               : diagnostic(
                   "pagination_incomplete",
@@ -499,7 +563,7 @@ async function runAdapter(
     }
 
     let uniqueJobs = deduplicate(collected);
-    if (!options.policy.violated && !budgetController.signal.aborted) {
+    if (scrapeFailure === null && !options.policy.violated && !budgetController.signal.aborted) {
       const enriched = await enrichDescriptions(
         context,
         uniqueJobs,
@@ -529,10 +593,12 @@ async function runAdapter(
       diagnostics: scrapeFailure === null ? [] : [scrapeFailure],
     });
   } catch (error) {
+    if (error instanceof BrowserInfrastructureFailure) throw error.original;
     if (options.policy.violated) return failedResult(assignment, startedAt, policyDiagnostic());
     if (budgetExpired || budgetController.signal.aborted) {
       return failedResult(assignment, startedAt, budgetDiagnostic());
     }
+    if (isClosedBrowserFailure(error)) throw error;
     return failedResult(assignment, startedAt, unexpectedFailure(error));
   } finally {
     clearTimeout(timer);
@@ -547,7 +613,6 @@ export async function scrapeBrowserSource(
 ): Promise<ScrapeResult> {
   return runAdapter(browser, assignment, {
     policy: createProductionRequestPolicy(),
-    ignoreHTTPSErrors: false,
   });
 }
 
@@ -558,18 +623,6 @@ export async function scrapeBrowserSourceWithSignal(
 ): Promise<ScrapeResult> {
   return runAdapter(browser, assignment, {
     policy: createProductionRequestPolicy(),
-    ignoreHTTPSErrors: false,
     externalSignal: signal,
-  });
-}
-
-export async function scrapeBrowserSourceForTest(
-  browser: Browser,
-  assignment: SourceAssignment,
-  options: { resolve: ResolveHost },
-): Promise<ScrapeResult> {
-  return runAdapter(browser, assignment, {
-    policy: createTestLoopbackRequestPolicy(options.resolve),
-    ignoreHTTPSErrors: true,
   });
 }

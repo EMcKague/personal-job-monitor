@@ -15,6 +15,7 @@ import { BROWSER_ADAPTER_VERSION } from "./browser-adapter";
 const WORKER_CONCURRENCY = 2;
 const SOURCE_BUDGET_LIMIT_MS = 240_000;
 const RUN_BUDGET_MS = 20 * 60_000;
+const FINALIZATION_RESERVE_MS = 60_000;
 
 export interface WorkerClock {
   now(): number;
@@ -84,6 +85,35 @@ function isRetryable(result: ScrapeResult): boolean {
 
 type AbortReason = "source" | "run";
 
+type OperationOutcome<T> =
+  { type: "result"; value: T } | { type: "error"; error: unknown } | { type: "abort" };
+
+async function settleBeforeAbort<T>(
+  operation: Promise<T>,
+  signal: AbortSignal,
+): Promise<OperationOutcome<T>> {
+  if (signal.aborted) {
+    void operation.catch(() => undefined);
+    return { type: "abort" };
+  }
+  let settleAbort!: () => void;
+  const aborted = new Promise<{ type: "abort" }>((resolve) => {
+    settleAbort = () => resolve({ type: "abort" });
+  });
+  signal.addEventListener("abort", settleAbort, { once: true });
+  try {
+    return await Promise.race([
+      operation.then(
+        (value) => ({ type: "result" as const, value }),
+        (error: unknown) => ({ type: "error" as const, error }),
+      ),
+      aborted,
+    ]);
+  } finally {
+    signal.removeEventListener("abort", settleAbort);
+  }
+}
+
 async function processSource(
   source: SourceAssignment,
   input: RunBrowserScanInput,
@@ -93,15 +123,10 @@ async function processSource(
   const startedAt = new Date(clock.now()).toISOString();
   const controller = new AbortController();
   let abortReason: AbortReason | null = null;
-  let settleAbort!: (reason: AbortReason) => void;
-  const aborted = new Promise<AbortReason>((resolve) => {
-    settleAbort = resolve;
-  });
   const abort = (reason: AbortReason): void => {
     if (abortReason !== null) return;
     abortReason = reason;
     controller.abort();
-    settleAbort(reason);
   };
   const onRunAbort = (): void => abort("run");
   if (runSignal.aborted) onRunAbort();
@@ -112,81 +137,40 @@ async function processSource(
     Math.min(source.budgetMs, SOURCE_BUDGET_LIMIT_MS),
   );
 
-  let finalResult: ScrapeResult;
   try {
-    if (abortReason !== null) {
-      finalResult = syntheticResult(
-        source,
-        clock,
-        startedAt,
-        safeDiagnostic("time_budget_exceeded", "The browser run deadline was reached.", false),
+    if (controller.signal.aborted) return false;
+    let finalResult: ScrapeResult | undefined;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const outcome = await settleBeforeAbort(
+        Promise.resolve().then(() => input.scrape(source, controller.signal)),
+        controller.signal,
       );
-    } else {
-      finalResult = syntheticResult(
-        source,
-        clock,
-        startedAt,
-        safeDiagnostic("unexpected_error", "The browser adapter failed unexpectedly.", true),
-      );
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        const scrape = Promise.resolve()
-          .then(() => input.scrape(source, controller.signal))
-          .then(
-            (value) => ({ type: "result" as const, value }),
-            () => ({ type: "error" as const }),
-          );
-        const outcome = await Promise.race([
-          scrape,
-          aborted.then((reason) => ({ type: "abort" as const, reason })),
-        ]);
-
-        if (outcome.type === "abort") {
-          finalResult = syntheticResult(
-            source,
-            clock,
-            startedAt,
-            safeDiagnostic(
-              "time_budget_exceeded",
-              outcome.reason === "run"
-                ? "The browser run deadline was reached."
-                : "The browser source exceeded its four-minute budget.",
-              false,
-            ),
-          );
-          break;
-        }
-
-        finalResult =
-          outcome.type === "result"
-            ? validatedResult(source, outcome.value, clock, startedAt)
-            : syntheticResult(
-                source,
-                clock,
-                startedAt,
-                safeDiagnostic(
-                  "unexpected_error",
-                  "The browser adapter failed unexpectedly.",
-                  true,
-                ),
-              );
-        if (attempt === 0 && isRetryable(finalResult) && !runSignal.aborted) continue;
-        break;
-      }
+      if (outcome.type === "abort") return false;
+      if (outcome.type === "error") throw outcome.error;
+      finalResult = validatedResult(source, outcome.value, clock, startedAt);
+      if (attempt === 0 && isRetryable(finalResult) && !controller.signal.aborted) continue;
+      break;
     }
+    if (finalResult === undefined || controller.signal.aborted) return false;
+
+    const ingest = await settleBeforeAbort(
+      Promise.resolve().then(() =>
+        input.api.ingest(
+          {
+            scanRunId: source.leaseOwner,
+            sourceId: source.id,
+            result: finalResult,
+          },
+          { signal: controller.signal },
+        ),
+      ),
+      controller.signal,
+    );
+    if (ingest.type !== "result" || controller.signal.aborted) return false;
+    return ingest.value.accepted && isTrustedScrapeResult(finalResult);
   } finally {
     clock.clearTimeout(sourceTimer);
     runSignal.removeEventListener("abort", onRunAbort);
-  }
-
-  try {
-    const response = await input.api.ingest({
-      scanRunId: source.leaseOwner,
-      sourceId: source.id,
-      result: finalResult,
-    });
-    return response.accepted && isTrustedScrapeResult(finalResult);
-  } catch {
-    return false;
   }
 }
 
@@ -194,21 +178,35 @@ export async function runBrowserScan(input: RunBrowserScanInput): Promise<Worker
   const clock = input.clock ?? systemClock;
   const startedMs = clock.now();
   const runController = new AbortController();
+  const workController = new AbortController();
   const runTimer = clock.setTimeout(() => runController.abort(), RUN_BUDGET_MS);
+  const workTimer = clock.setTimeout(
+    () => workController.abort(),
+    RUN_BUDGET_MS - FINALIZATION_RESERVE_MS,
+  );
+  const abortWorkFromRun = (): void => workController.abort(runController.signal.reason);
+  runController.signal.addEventListener("abort", abortWorkFromRun, { once: true });
   let scanRunId: string | undefined;
   let workerError: unknown;
   let completionError: unknown;
   let summary: WorkerSummary = { succeeded: 0, failed: 0, durationMs: 0 };
 
   try {
-    const created = BrowserAssignmentsSchema.parse(
-      await input.api.createRun({
-        trigger: input.trigger,
-        ...(input.requestedSourceId === undefined
-          ? {}
-          : { requestedSourceId: input.requestedSourceId }),
-      }),
+    const create = await settleBeforeAbort(
+      input.api.createRun(
+        {
+          trigger: input.trigger,
+          ...(input.requestedSourceId === undefined
+            ? {}
+            : { requestedSourceId: input.requestedSourceId }),
+        },
+        { signal: workController.signal },
+      ),
+      workController.signal,
     );
+    if (create.type === "abort") throw new Error("Browser worker deadline was reached");
+    if (create.type === "error") throw create.error;
+    const created = BrowserAssignmentsSchema.parse(create.value);
     scanRunId = created.scanRunId;
     if (created.sources.some(({ leaseOwner }) => leaseOwner !== created.scanRunId)) {
       throw new Error("Browser assignment lease owner does not match the scan run");
@@ -217,7 +215,7 @@ export async function runBrowserScan(input: RunBrowserScanInput): Promise<Worker
     const limit = pLimit(WORKER_CONCURRENCY);
     const settled = await Promise.allSettled(
       created.sources.map((source) =>
-        limit(() => processSource(source, input, clock, runController.signal)),
+        limit(() => processSource(source, input, clock, workController.signal)),
       ),
     );
     const internalFailure = settled.find(
@@ -233,22 +231,34 @@ export async function runBrowserScan(input: RunBrowserScanInput): Promise<Worker
   } catch (error) {
     workerError = error;
   } finally {
-    clock.clearTimeout(runTimer);
     summary = WorkerSummarySchema.parse({
       ...summary,
       durationMs: Math.max(0, Math.floor(clock.now() - startedMs)),
     });
     if (scanRunId !== undefined) {
       try {
-        await input.api.complete({
-          scanRunId,
-          finishedAt: new Date(clock.now()).toISOString(),
-          workerSummary: summary,
-        });
+        const completion = await settleBeforeAbort(
+          input.api.complete(
+            {
+              scanRunId,
+              finishedAt: new Date(clock.now()).toISOString(),
+              workerSummary: summary,
+            },
+            { signal: runController.signal },
+          ),
+          runController.signal,
+        );
+        if (completion.type === "abort") {
+          throw new Error("Browser completion deadline was reached");
+        }
+        if (completion.type === "error") throw completion.error;
       } catch (error) {
         completionError = error;
       }
     }
+    clock.clearTimeout(workTimer);
+    clock.clearTimeout(runTimer);
+    runController.signal.removeEventListener("abort", abortWorkFromRun);
   }
 
   if (workerError !== undefined && completionError !== undefined) {

@@ -22,11 +22,11 @@
             app.innerHTML = `<h1>Platform Engineer</h1><section class="job-description"><p>Operate reliable cloud systems.</p></section>`;
             return;
           }
-          if (mode === "captcha") {
+          if (mode === "captcha" || (mode === "later-captcha" && page > 1)) {
             app.innerHTML = `<h1>Verify you are human</h1><div class="g-recaptcha" data-sitekey="fixture"></div>`;
             return;
           }
-          if (mode === "denied") {
+          if (mode === "denied" || (mode === "later-denied" && page > 1)) {
             app.innerHTML = `<h1>Access Denied</h1><p>Automated access is prohibited.</p>`;
             return;
           }
@@ -42,6 +42,40 @@
               description: "<p>Rendered structured description.</p>",
             });
             document.head.append(script);
+            return;
+          }
+          if (mode === "egress") {
+            const udpPort = Number(parameters.get("udpPort") ?? "9");
+            try {
+              const peer = new RTCPeerConnection({
+                iceServers: [{ urls: `stun:127.0.0.1:${udpPort}` }],
+              });
+              peer.createDataChannel("policy-probe");
+              peer
+                .createOffer()
+                .then((offer) => peer.setLocalDescription(offer))
+                .catch(() => undefined);
+            } catch {}
+
+            if (typeof WebTransport === "function") {
+              const marker = new Image();
+              marker.src = "/webtransport-api-exposed";
+              document.body.append(marker);
+            }
+
+            const iframe = document.createElement("iframe");
+            const markerUrl = `${location.origin}/data-document-executed`;
+            iframe.src = `data:text/html;charset=utf-8,${encodeURIComponent(
+              `<script>new Image().src=${JSON.stringify(markerUrl)}<\/script>`,
+            )}`;
+            document.body.append(iframe);
+
+            setTimeout(() => {
+              app.insertAdjacentHTML(
+                "beforeend",
+                `<article class="job-card"><h2 class="job-title">Egress-safe Engineer</h2><a class="job-link" href="/job/egress"></a><span class="location">Remote</span><div class="job-description">Safe rendered content.</div></article>`,
+              );
+            }, 500);
             return;
           }
 
@@ -74,7 +108,10 @@
             const nextPage =
               mode === "private-next"
                 ? `https://private.test:${location.port}/private-page`
-                : "/jobs?page=2";
+                : `/jobs?${new URLSearchParams({
+                    ...(mode === "board" ? {} : { mode }),
+                    page: "2",
+                  })}`;
             app.insertAdjacentHTML(
               "beforeend",
               `<article class="job-card"><h2 class="job-title">Web Developer</h2><a class="job-link" href="/job/web"></a><span class="location">Denver, CO</span></article><a class="next-page" href="${nextPage}">Next</a>`,

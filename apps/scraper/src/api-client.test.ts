@@ -240,4 +240,28 @@ describe("protected scraper API client", () => {
     expect(String(error)).not.toContain(SECRET);
     expect((error as { excerpt: string }).excerpt.length).toBeLessThanOrEqual(500);
   });
+
+  it("links a caller deadline into one request and removes it after the body settles", async () => {
+    const caller = new AbortController();
+    let requestSignal: AbortSignal | null | undefined;
+    let resolveFetch!: (response: Response) => void;
+    const client = createScraperApiClient(env(), {
+      fetch: async (_url, init) => {
+        requestSignal = init?.signal;
+        return await new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        });
+      },
+    });
+
+    const pending = client.createRun({ trigger: "manual" }, { signal: caller.signal });
+    for (let index = 0; index < 4; index += 1) await Promise.resolve();
+    caller.abort(new DOMException("worker deadline", "AbortError"));
+    await Promise.resolve();
+    const abortedWithCaller = requestSignal?.aborted;
+    resolveFetch(Response.json(assignments));
+    await pending.catch(() => undefined);
+
+    expect(abortedWithCaller).toBe(true);
+  });
 });

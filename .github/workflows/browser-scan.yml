@@ -16,11 +16,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   scan:
-    timeout-minutes: 20
+    timeout-minutes: 30
     runs-on: ubuntu-latest
-    env:
-      APP_URL: ${{ secrets.APP_URL }}
-      SCRAPER_INGEST_SECRET: ${{ secrets.SCRAPER_INGEST_SECRET }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -31,7 +28,14 @@ jobs:
       - run: pnpm --filter @job-monitor/scraper exec playwright install --with-deps chromium
       - name: Run scheduled or all-source scan
         if: ${{ inputs.source_id == '' }}
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          SCRAPER_INGEST_SECRET: ${{ secrets.SCRAPER_INGEST_SECRET }}
         run: pnpm --filter @job-monitor/scraper scan
       - name: Run one manually selected source
         if: ${{ inputs.source_id != '' }}
-        run: pnpm --filter @job-monitor/scraper scan -- --source-id="${{ inputs.source_id }}"
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          SCRAPER_INGEST_SECRET: ${{ secrets.SCRAPER_INGEST_SECRET }}
+          SOURCE_ID: ${{ inputs.source_id }}
+        run: pnpm --filter @job-monitor/scraper scan -- --source-id="$SOURCE_ID"

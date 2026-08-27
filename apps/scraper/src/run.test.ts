@@ -253,7 +253,27 @@ describe("browser worker orchestration", () => {
     expect(base.ingested.sort()).toEqual(sources.map(({ id }) => id).sort());
   });
 
-  it("aborts one source at the exact four-minute assignment budget and ingests an incomplete result", async () => {
+  it("propagates a rejected scrape as infrastructure without retry and still completes once", async () => {
+    const source = assignment(0);
+    const base = apiClient(assignments([source]));
+    let attempts = 0;
+
+    await expect(
+      runBrowserScan({
+        trigger: "manual",
+        api: base.api,
+        scrape: async () => {
+          attempts += 1;
+          throw new Error("browser disconnected");
+        },
+      }),
+    ).rejects.toThrow("browser disconnected");
+    expect(attempts).toBe(1);
+    expect(base.ingested).toEqual([]);
+    expect(base.completions).toHaveLength(1);
+  });
+
+  it("aborts one source at the exact four-minute end-to-end assignment budget", async () => {
     const clock = new ManualClock();
     const source = assignment(0);
     const base = apiClient(assignments([source]));
@@ -276,11 +296,116 @@ describe("browser worker orchestration", () => {
 
     expect(aborted).toBe(true);
     expect(summary).toEqual({ succeeded: 0, failed: 1, durationMs: 240_000 });
-    expect(base.ingested).toEqual([source.id]);
+    expect(base.ingested).toEqual([]);
     expect(base.completions).toHaveLength(1);
   });
 
-  it("aborts the run at 20 minutes, does not start queued scrapes, and completes exactly once", async () => {
+  it("keeps the four-minute source deadline active through its ingest tail", async () => {
+    const clock = new ManualClock();
+    const source = assignment(0);
+    const ingestStarted = deferred<void>();
+    const releaseIngest = deferred<Awaited<ReturnType<ScraperApiClient["ingest"]>>>();
+    let ingestSignal: AbortSignal | undefined;
+    const base = apiClient(assignments([source]));
+    base.api.ingest = (async (_input, options?: { signal?: AbortSignal }) => {
+      ingestSignal = options?.signal;
+      ingestStarted.resolve();
+      return await releaseIngest.promise;
+    }) as ScraperApiClient["ingest"];
+    const pending = runBrowserScan({
+      trigger: "manual",
+      api: base.api,
+      clock,
+      scrape: async (value) => scrapeResult(value),
+    });
+    await ingestStarted.promise;
+
+    clock.advance(240_000);
+    await settle();
+    const tailWasAborted = ingestSignal?.aborted;
+    releaseIngest.resolve({
+      accepted: true,
+      summary: {
+        discovered: 0,
+        updated: 0,
+        inactivated: 0,
+        reactivated: 0,
+        newApplyNowJobIds: [],
+        newGoalJobIds: [],
+      },
+    });
+    const summary = await pending;
+
+    expect(tailWasAborted).toBe(true);
+    expect(summary).toEqual({ succeeded: 0, failed: 1, durationMs: 240_000 });
+    expect(base.completions).toHaveLength(1);
+  });
+
+  it("invokes completion before the 20-minute deadline even with many hanging sources", async () => {
+    const clock = new ManualClock();
+    const sources = Array.from({ length: 20 }, (_, index) => assignment(index));
+    const completionTimes: number[] = [];
+    const base = apiClient(assignments(sources), {
+      complete: async (input) => {
+        completionTimes.push(clock.now());
+        base.completions.push(input);
+        return { finalized: true, notificationQueued: false };
+      },
+    });
+    const pending = runBrowserScan({
+      trigger: "manual",
+      api: base.api,
+      clock,
+      scrape: async () => await new Promise<ScrapeResult>(() => undefined),
+    });
+    await settle();
+
+    clock.advance(1_170_000);
+    await settle();
+    const completionCountBeforeDeadline = completionTimes.length;
+    clock.advance(30_000);
+    await pending;
+
+    expect(completionCountBeforeDeadline).toBe(1);
+    expect(completionTimes[0]! - START_MS).toBeLessThan(1_200_000);
+  });
+
+  it("passes the end-to-end deadline through create and an open completion tail", async () => {
+    const clock = new ManualClock();
+    const completionStarted = deferred<void>();
+    const releaseCompletion = deferred<{ finalized: true; notificationQueued: false }>();
+    let createSignal: AbortSignal | undefined;
+    let completionSignal: AbortSignal | undefined;
+    const base = apiClient(assignments([]));
+    base.api.createRun = (async (_input, options?: { signal?: AbortSignal }) => {
+      createSignal = options?.signal;
+      return assignments([]);
+    }) as ScraperApiClient["createRun"];
+    base.api.complete = (async (_input, options?: { signal?: AbortSignal }) => {
+      completionSignal = options?.signal;
+      completionStarted.resolve();
+      return await releaseCompletion.promise;
+    }) as ScraperApiClient["complete"];
+    const pending = runBrowserScan({
+      trigger: "manual",
+      api: base.api,
+      clock,
+      scrape: async (value) => scrapeResult(value),
+    }).catch((error: unknown) => error);
+    await completionStarted.promise;
+
+    const createHadLiveDeadline = createSignal instanceof AbortSignal && !createSignal.aborted;
+    clock.advance(1_200_000);
+    await settle();
+    const completionTailWasAborted = completionSignal?.aborted;
+    releaseCompletion.resolve({ finalized: true, notificationQueued: false });
+    await pending;
+
+    expect(createHadLiveDeadline).toBe(true);
+    expect(completionTailWasAborted).toBe(true);
+  });
+
+  it("reserves finalization time, does not start queued scrapes, and completes exactly once", async () => {
     const clock = new ManualClock();
     const sources = Array.from({ length: 12 }, (_, index) => assignment(index));
     const base = apiClient(assignments(sources));
@@ -296,15 +421,17 @@ describe("browser worker orchestration", () => {
     });
 
     await settle();
-    for (let interval = 0; interval < 5; interval += 1) {
+    for (let interval = 0; interval < 4; interval += 1) {
       clock.advance(240_000);
       await settle();
     }
+    clock.advance(180_000);
+    await settle();
     const summary = await pending;
 
-    expect(summary).toEqual({ succeeded: 0, failed: 12, durationMs: 1_200_000 });
+    expect(summary).toEqual({ succeeded: 0, failed: 12, durationMs: 1_140_000 });
     expect(started).toHaveLength(10);
-    expect(base.ingested).toHaveLength(12);
+    expect(base.ingested).toHaveLength(0);
     expect(base.completions).toHaveLength(1);
     expect(base.completions[0]?.workerSummary).toEqual(summary);
   });
@@ -390,25 +517,71 @@ describe("browser worker CLI", () => {
     expect(code).toBe(1);
     expect(launches).toBe(0);
   });
+
+  it("returns one when the production adapter cannot create a context on a closed browser", async () => {
+    const source = assignment(0);
+    const base = apiClient(assignments([source]));
+    const fakeBrowser = {
+      newContext: async () => {
+        throw new Error("browser has been closed");
+      },
+      close: async () => undefined,
+    } as unknown as Awaited<ReturnType<Parameters<typeof runCli>[2]["launchBrowser"]>>;
+
+    const code = await runCli(
+      [],
+      {},
+      {
+        launchBrowser: async () => fakeBrowser,
+        createApiClient: () => base.api,
+        runScan: runBrowserScan,
+        logError: () => undefined,
+      },
+    );
+
+    expect(code).toBe(1);
+    expect(base.ingested).toEqual([]);
+    expect(base.completions).toHaveLength(1);
+  });
 });
 
 describe("GitHub browser scan workflow", () => {
-  it("is valid YAML with two local schedules, a manual UUID input, and a 20-minute Chromium job", async () => {
+  it("parses with exact schedules, pinned setup, scoped secrets, and injection-safe input", async () => {
     const path = fileURLToPath(
       new URL("../../../.github/workflows/browser-scan.yml", import.meta.url),
     );
     const yaml = await readFile(path, "utf8");
 
-    await expect(format(yaml, { parser: "yaml" })).resolves.toContain(
-      "name: Browser job-board scan",
-    );
+    const formatted = await format(yaml, { parser: "yaml" });
+    expect(formatted).toContain("name: Browser job-board scan");
     expect(yaml.match(/timezone:\s*["']America\/Denver["']/g)).toHaveLength(2);
     expect(yaml).toMatch(/cron:\s*["']0 6 \* \* \*["']/);
     expect(yaml).toMatch(/cron:\s*["']0 17 \* \* \*["']/);
-    expect(yaml).toMatch(/timeout-minutes:\s*20/);
+    expect(yaml).toMatch(/source_id:[\s\S]*?required:\s*false[\s\S]*?type:\s*string/);
+    expect(yaml).toMatch(/timeout-minutes:\s*30/);
+    expect(yaml).toContain("uses: actions/checkout@v4");
+    expect(yaml).toContain("uses: pnpm/action-setup@v4");
+    expect(yaml).toMatch(/version:\s*9\.12\.0/);
+    expect(yaml).toContain("uses: actions/setup-node@v4");
+    expect(yaml).toMatch(/node-version:\s*22/);
+    expect(yaml).toContain("pnpm install --frozen-lockfile");
     expect(yaml).toContain("playwright install --with-deps chromium");
     expect(yaml).toContain("inputs.source_id == ''");
     expect(yaml).toContain("inputs.source_id != ''");
-    expect(yaml).toContain("SCRAPER_INGEST_SECRET: ${{ secrets.SCRAPER_INGEST_SECRET }}");
+    expect(yaml.match(/APP_URL:\s*\$\{\{ secrets\.APP_URL \}\}/g)).toHaveLength(2);
+    expect(
+      yaml.match(/SCRAPER_INGEST_SECRET:\s*\$\{\{ secrets\.SCRAPER_INGEST_SECRET \}\}/g),
+    ).toHaveLength(2);
+    expect(yaml).not.toMatch(/DATABASE_URL|RESEND_API_KEY|RESEND_FROM/);
+
+    const selectedStep = yaml.slice(yaml.indexOf("- name: Run one manually selected source"));
+    const selectedRun = selectedStep.match(/^\s*run:\s*(.+)$/m)?.[1] ?? "";
+    expect(selectedStep).toContain("SOURCE_ID: ${{ inputs.source_id }}");
+    expect(selectedRun).toContain('--source-id="$SOURCE_ID"');
+    expect(selectedRun).not.toContain("${{ inputs.source_id }}");
+
+    const setupPrefix = yaml.slice(0, yaml.indexOf("- name: Run scheduled or all-source scan"));
+    expect(setupPrefix).not.toContain("secrets.APP_URL");
+    expect(setupPrefix).not.toContain("secrets.SCRAPER_INGEST_SECRET");
   });
 });

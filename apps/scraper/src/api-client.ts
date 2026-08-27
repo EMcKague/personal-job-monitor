@@ -24,13 +24,24 @@ export type ScraperApiClientDependencies = {
   clearTimeout?: (handle: TimerHandle) => void;
 };
 
+export type ScraperApiRequestOptions = Readonly<{ signal?: AbortSignal }>;
+
 export interface ScraperApiClient {
-  createRun(input: {
-    trigger: "schedule" | "manual";
-    requestedSourceId?: string;
-  }): Promise<BrowserAssignments>;
-  ingest(input: BrowserIngestRequest): Promise<BrowserIngestResponse>;
-  complete(input: BrowserCompleteRequest): Promise<BrowserCompleteResponse>;
+  createRun(
+    input: {
+      trigger: "schedule" | "manual";
+      requestedSourceId?: string;
+    },
+    options?: ScraperApiRequestOptions,
+  ): Promise<BrowserAssignments>;
+  ingest(
+    input: BrowserIngestRequest,
+    options?: ScraperApiRequestOptions,
+  ): Promise<BrowserIngestResponse>;
+  complete(
+    input: BrowserCompleteRequest,
+    options?: ScraperApiRequestOptions,
+  ): Promise<BrowserCompleteResponse>;
 }
 
 export class ScraperApiError extends Error {
@@ -69,11 +80,19 @@ export function createScraperApiClient(
     dependencies.clearTimeout ??
     ((handle: TimerHandle): void => clearTimeout(handle as ReturnType<typeof setTimeout>));
 
-  const request = async <T>(path: string, body: unknown, schema: ResponseSchema<T>): Promise<T> => {
+  const request = async <T>(
+    path: string,
+    body: unknown,
+    schema: ResponseSchema<T>,
+    options: ScraperApiRequestOptions,
+  ): Promise<T> => {
     const url = new URL(path, env.APP_URL);
     if (url.protocol !== "https:") throw new Error("HTTPS APP_URL required");
 
     const controller = new AbortController();
+    const abortFromCaller = (): void => controller.abort(options.signal?.reason);
+    if (options.signal?.aborted) abortFromCaller();
+    else options.signal?.addEventListener("abort", abortFromCaller, { once: true });
     let timedOut = false;
     const timer = startTimer(() => {
       timedOut = true;
@@ -125,21 +144,27 @@ export function createScraperApiClient(
       return parsed.data;
     } finally {
       stopTimer(timer);
+      options.signal?.removeEventListener("abort", abortFromCaller);
     }
   };
 
   return {
-    createRun(input) {
+    createRun(input, options = {}) {
       const body = BrowserSourcesRequestSchema.parse(input);
-      return request("/api/internal/scraper/sources", body, BrowserAssignmentsSchema);
+      return request("/api/internal/scraper/sources", body, BrowserAssignmentsSchema, options);
     },
-    ingest(input) {
+    ingest(input, options = {}) {
       const body = BrowserIngestRequestSchema.parse(input);
-      return request("/api/internal/scraper/ingest", body, BrowserIngestResponseSchema);
+      return request("/api/internal/scraper/ingest", body, BrowserIngestResponseSchema, options);
     },
-    complete(input) {
+    complete(input, options = {}) {
       const body = BrowserCompleteRequestSchema.parse(input);
-      return request("/api/internal/scraper/complete", body, BrowserCompleteResponseSchema);
+      return request(
+        "/api/internal/scraper/complete",
+        body,
+        BrowserCompleteResponseSchema,
+        options,
+      );
     },
   };
 }

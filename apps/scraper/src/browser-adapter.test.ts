@@ -1,15 +1,26 @@
 import { readFile } from "node:fs/promises";
+import { createSocket } from "node:dgram";
 import { createServer, type Server } from "node:https";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
+import type { SafeFetch } from "@job-monitor/adapters";
 import { ScrapeResultSchema, type SourceAssignment } from "@job-monitor/core";
 import { chromium, type Browser, type BrowserContextOptions } from "playwright";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import {
-  scrapeBrowserSource,
-  scrapeBrowserSourceForTest,
-  scrapeBrowserSourceWithSignal,
-} from "./browser-adapter";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+const testTransport = vi.hoisted(() => ({
+  createSafeFetch: vi.fn<() => SafeFetch>(),
+}));
+
+vi.mock("@job-monitor/adapters", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@job-monitor/adapters")>()),
+  createSafeFetch: testTransport.createSafeFetch,
+}));
+
+import { scrapeBrowserSource, scrapeBrowserSourceWithSignal } from "./browser-adapter";
+import * as browserAdapterModule from "./browser-adapter";
+import { createLoopbackFixtureSafeFetch } from "./browser-adapter.test-support";
+import * as requestPolicyModule from "./request-policy";
 
 const SOURCE_ID = "00000000-0000-4000-8000-000000000001";
 const RUN_ID = "10000000-0000-4000-8000-000000000001";
@@ -147,9 +158,16 @@ beforeAll(async () => {
     fixtureServer.listen(0, "127.0.0.1", () => resolve());
   });
   fixturePort = (fixtureServer.address() as AddressInfo).port;
+  testTransport.createSafeFetch.mockImplementation(() =>
+    createLoopbackFixtureSafeFetch(testResolve),
+  );
   browser = await chromium.launch({
     headless: true,
-    args: ["--no-proxy-server", "--host-resolver-rules=MAP private.test 127.0.0.1"],
+    args: [
+      "--ignore-certificate-errors",
+      "--no-proxy-server",
+      "--host-resolver-rules=MAP private.test 127.0.0.1",
+    ],
   });
 }, 120_000);
 
@@ -167,9 +185,7 @@ describe("rendered Playwright extraction", () => {
     requests.length = 0;
     websocketUpgrades = 0;
 
-    const result = await scrapeBrowserSourceForTest(browser, assignment("/redirect"), {
-      resolve: testResolve,
-    });
+    const result = await scrapeBrowserSource(browser, assignment("/redirect"));
 
     expect(result).toMatchObject({
       sourceId: SOURCE_ID,
@@ -199,9 +215,7 @@ describe("rendered Playwright extraction", () => {
   });
 
   it("prefers JSON-LD inserted by client-side rendering over selector cards", async () => {
-    const result = await scrapeBrowserSourceForTest(browser, assignment("/jobs?mode=jsonld"), {
-      resolve: testResolve,
-    });
+    const result = await scrapeBrowserSource(browser, assignment("/jobs?mode=jsonld"));
 
     expect(result).toMatchObject({
       complete: true,
@@ -219,9 +233,7 @@ describe("rendered Playwright extraction", () => {
     ["captcha", "captcha_detected"],
     ["denied", "policy_disallowed"],
   ] as const)("returns a safe nonretryable %s result", async (mode, category) => {
-    const result = await scrapeBrowserSourceForTest(browser, assignment(`/jobs?mode=${mode}`), {
-      resolve: testResolve,
-    });
+    const result = await scrapeBrowserSource(browser, assignment(`/jobs?mode=${mode}`));
 
     expect(result).toMatchObject({
       complete: false,
@@ -233,11 +245,7 @@ describe("rendered Playwright extraction", () => {
   });
 
   it("classifies rendered access-denied text before its HTTP status", async () => {
-    const result = await scrapeBrowserSourceForTest(
-      browser,
-      assignment("/jobs?mode=denied&status=403"),
-      { resolve: testResolve },
-    );
+    const result = await scrapeBrowserSource(browser, assignment("/jobs?mode=denied&status=403"));
 
     expect(result).toMatchObject({
       complete: false,
@@ -248,11 +256,7 @@ describe("rendered Playwright extraction", () => {
   it("aborts a subrequest that resolves privately and keeps the result incomplete", async () => {
     requests.length = 0;
 
-    const result = await scrapeBrowserSourceForTest(
-      browser,
-      assignment("/jobs?mode=probe-private"),
-      { resolve: testResolve },
-    );
+    const result = await scrapeBrowserSource(browser, assignment("/jobs?mode=probe-private"));
 
     expect(result).toMatchObject({
       complete: false,
@@ -265,9 +269,7 @@ describe("rendered Playwright extraction", () => {
   it("validates a redirect destination before the private target is requested", async () => {
     requests.length = 0;
 
-    const result = await scrapeBrowserSourceForTest(browser, assignment("/redirect-private"), {
-      resolve: testResolve,
-    });
+    const result = await scrapeBrowserSource(browser, assignment("/redirect-private"));
 
     expect(result).toMatchObject({
       complete: false,
@@ -279,11 +281,7 @@ describe("rendered Playwright extraction", () => {
   it("stops detail work after a later pagination URL fails the public policy", async () => {
     requests.length = 0;
 
-    const result = await scrapeBrowserSourceForTest(
-      browser,
-      assignment("/jobs?mode=private-next"),
-      { resolve: testResolve },
-    );
+    const result = await scrapeBrowserSource(browser, assignment("/jobs?mode=private-next"));
 
     expect(result).toMatchObject({
       complete: false,
@@ -293,14 +291,28 @@ describe("rendered Playwright extraction", () => {
     expect(requests.some((value) => value.endsWith("/job/web"))).toBe(false);
   });
 
+  it.each([
+    ["later-captcha", "captcha_detected"],
+    ["later-denied", "policy_disallowed"],
+  ] as const)(
+    "preserves a %s diagnostic from pagination and stops detail work",
+    async (mode, category) => {
+      requests.length = 0;
+
+      const result = await scrapeBrowserSource(browser, assignment(`/jobs?mode=${mode}&page=1`));
+
+      expect(result).toMatchObject({
+        complete: false,
+        diagnostics: [{ category, retryable: false }],
+      });
+      expect(requests.some((value) => value.endsWith("/job/web"))).toBe(false);
+    },
+  );
+
   it("requests at most 25 rendered pagination pages", async () => {
     requests.length = 0;
 
-    const result = await scrapeBrowserSourceForTest(
-      browser,
-      assignment("/jobs?mode=endless&page=1"),
-      { resolve: testResolve },
-    );
+    const result = await scrapeBrowserSource(browser, assignment("/jobs?mode=endless&page=1"));
 
     expect(result).toMatchObject({
       complete: false,
@@ -313,7 +325,7 @@ describe("rendered Playwright extraction", () => {
 
   it("classifies an invalid selector configuration without navigating", async () => {
     requests.length = 0;
-    const result = await scrapeBrowserSourceForTest(
+    const result = await scrapeBrowserSource(
       browser,
       assignment("/jobs", {
         adapterConfig: {
@@ -322,7 +334,6 @@ describe("rendered Playwright extraction", () => {
           urlSelector: "a.job-link",
         },
       }),
-      { resolve: testResolve },
     );
 
     expect(result).toMatchObject({
@@ -331,9 +342,57 @@ describe("rendered Playwright extraction", () => {
     });
     expect(requests).toEqual([]);
   });
+
+  it("prevents WebRTC from sending STUN outside Playwright request routing", async () => {
+    const udp = createSocket("udp4");
+    const packets: Buffer[] = [];
+    udp.on("message", (packet) => packets.push(packet));
+    await new Promise<void>((resolve, reject) => {
+      udp.once("error", reject);
+      udp.bind(0, "127.0.0.1", resolve);
+    });
+    const udpPort = (udp.address() as AddressInfo).port;
+
+    try {
+      const result = await scrapeBrowserSource(
+        browser,
+        assignment(`/jobs?mode=egress&udpPort=${udpPort}`),
+      );
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+
+      expect(result.complete).toBe(true);
+      expect(packets).toEqual([]);
+    } finally {
+      await new Promise<void>((resolve) => udp.close(() => resolve()));
+    }
+  });
+
+  it("prevents non-image data documents from executing", async () => {
+    requests.length = 0;
+
+    const result = await scrapeBrowserSource(browser, assignment("/jobs?mode=egress&udpPort=9"));
+
+    expect(result.complete).toBe(true);
+    expect(requests.some((value) => value.includes("data-document-executed"))).toBe(false);
+  });
+
+  it("removes WebTransport before fixture JavaScript", async () => {
+    requests.length = 0;
+
+    const result = await scrapeBrowserSource(browser, assignment("/jobs?mode=egress&udpPort=9"));
+
+    expect(result.complete).toBe(true);
+    expect(requests.some((value) => value.includes("webtransport-api-exposed"))).toBe(false);
+  });
 });
 
 describe("production browser policy construction", () => {
+  it("does not export a production-selectable loopback or TLS bypass", () => {
+    expect(browserAdapterModule).not.toHaveProperty("scrapeBrowserSourceForTest");
+    expect(requestPolicyModule).not.toHaveProperty("BrowserRequestPolicy");
+    expect(requestPolicyModule).not.toHaveProperty("createTestLoopbackRequestPolicy");
+  });
+
   it("rejects initial HTTP and ignores attempted loopback/TLS overrides before context creation", async () => {
     let contextCount = 0;
     const fakeBrowser = {
@@ -346,28 +405,20 @@ describe("production browser policy construction", () => {
       ...assignment("/jobs"),
       url: "http://127.0.0.1/jobs",
     };
-    const privateSource = {
-      ...assignment("/jobs"),
-      url: "https://127.0.0.1/jobs",
-    };
     const attemptedOverrides = {
       resolve: async () => ["8.8.8.8"],
       ignoreHTTPSErrors: true,
     };
 
-    const insecureResult = await scrapeBrowserSource(fakeBrowser, insecure);
-    const privateResult = await (
+    const insecureResult = await (
       scrapeBrowserSource as unknown as (
         browser: Browser,
         source: SourceAssignment,
         options: unknown,
       ) => ReturnType<typeof scrapeBrowserSource>
-    )(fakeBrowser, privateSource, attemptedOverrides);
+    )(fakeBrowser, insecure, attemptedOverrides);
 
     expect(insecureResult.diagnostics).toMatchObject([
-      { category: "policy_disallowed", retryable: false },
-    ]);
-    expect(privateResult.diagnostics).toMatchObject([
       { category: "policy_disallowed", retryable: false },
     ]);
     expect(contextCount).toBe(0);
@@ -404,6 +455,33 @@ describe("production browser policy construction", () => {
         ignoreHTTPSErrors: false,
       }),
     ]);
+  });
+
+  it("propagates a browser disconnect raised during navigation", async () => {
+    const fakePage = {
+      on: () => fakePage,
+      goto: async () => {
+        throw new Error("browser has been closed");
+      },
+    };
+    const fakeContext = {
+      route: async () => undefined,
+      routeWebSocket: async () => undefined,
+      addInitScript: async () => undefined,
+      on: () => fakeContext,
+      newPage: async () => fakePage,
+      close: async () => undefined,
+    };
+    const fakeBrowser = {
+      newContext: async () => fakeContext,
+    } as unknown as Browser;
+
+    await expect(
+      scrapeBrowserSource(fakeBrowser, {
+        ...assignment("/jobs"),
+        url: "https://8.8.8.8/jobs",
+      }),
+    ).rejects.toThrow("browser has been closed");
   });
 
   it("closes an active production context as soon as the worker signal aborts", async () => {
