@@ -1,0 +1,19 @@
+{
+  "name": "@job-monitor/scraper",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "live-smoke": "tsx src/live-smoke.ts",
+    "typecheck": "tsc --noEmit",
+    "scan": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "@job-monitor/adapters": "workspace:*",
+    "@job-monitor/config": "workspace:*",
+    "@job-monitor/core": "workspace:*",
+    "p-limit": "7.3.1",
+    "playwright": "1.62.1"
+  }
+}

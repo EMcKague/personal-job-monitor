@@ -368,19 +368,20 @@ Vercel schedules in UTC. For each 6:00 AM, 5:00 PM, and 6:00 PM Denver event, `v
 
 Because Hobby invocation time is imprecise within the hour, “6:00 AM” means the 6:00–6:59 AM local window, and likewise for 5:00 PM and 6:00 PM.
 
-The lightweight scan stops accepting new source work after 240 seconds. Individual network attempts default to 20 seconds, with no more than two total attempts for transient errors. Concurrency defaults to three.
+The lightweight scan has a 240-second internal budget: adapter work and retries stop after 210 seconds, leaving a 30-second durable persistence, finalization, and outbox reserve. Its propagated abort signal cancels in-flight requests and response-body reads. Each authorized invocation owns an isolated database client; at the hard boundary the client is terminated so blocked PostgreSQL work rolls back and cannot commit after the response or be reused. Normal lightweight terminalization atomically commits the terminal run, owned-lease release, and deterministic immediate outbox. If cancellation rolls back that transaction, a later protected cron reconciles the still-running Vercel run after the four-minute runtime cutoff and any live five-minute lease has expired. Recovery uses only durable outcomes, releases owned leases, and stages the deterministic immediate outbox once. Individual network attempts default to 20 seconds, with no more than two total attempts for transient errors. Concurrency defaults to three, and source leases last five minutes.
 
 ### 14.2 GitHub Actions
 
 The workflow uses GitHub's timezone-aware schedule with `America/Denver` at 6:00 AM and 5:00 PM, plus `workflow_dispatch`.
 
-- Maximum scheduled workflow duration: 20 minutes.
-- Maximum per-source browser budget: 4 minutes including one retry.
+- Maximum scheduled worker duration: 20 minutes: 19 minutes of source work plus a one-minute completion reserve.
+- Maximum per-source browser budget: 4 minutes including one retry: 210 seconds of browser work plus a 30-second protected-ingest and cleanup reserve.
+- Durable browser assignment lease: 21 minutes, covering the complete worker budget plus the completion reserve; completion and stale finalization release owned leases.
 - Maximum browser concurrency: two.
 
 At two maximum-length scheduled runs daily, the browser workflow consumes no more than about 1,240 minutes in a 31-day month, leaving capacity within GitHub Free's 2,000 private-repository minutes for CI and manual runs.
 
-A source that exceeds its per-source budget in two consecutive scheduled scans becomes `cost_blocked` and is excluded from automatic scans until the owner manually re-enables it. The dashboard and digest explain that it requires more browser time than V1 permits.
+A source that exceeds its per-source budget posts a replay-safe incomplete result with no invented jobs and a `time_budget_exceeded` diagnostic. Two consecutive per-source budget outcomes make it `cost_blocked` and exclude it from automatic scans until the owner manually re-enables it. Overall lightweight/browser run cutoffs are neutral and do not advance the source cost guard. The dashboard and digest explain that a cost-blocked source requires more browser time than V1 permits.
 
 ## 15. Reliability and Error Handling
 
@@ -411,7 +412,7 @@ Rules:
 - Failed or incomplete scans never deactivate jobs.
 - Lightweight transient failures receive one bounded retry. Browser sources receive one retry within the per-source budget.
 - Resend failures remain in the outbox with bounded exponential retry on later scheduled invocations.
-- Per-source leases expire automatically so a crashed run cannot permanently lock a source.
+- Per-source leases expire automatically so a crashed run cannot permanently lock a source. Protected cron recovery applies runtime-specific stale cutoffs (four minutes for Vercel and 20 minutes for browser), never finalizes a run with a live lease, and clears leases still owned by the terminal run. Normal browser completion also clears its owned leases.
 
 ## 16. Security and Responsible Access
 

@@ -1,0 +1,34 @@
+name: Read-only live source smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: Public HTTPS career or job-board URL
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.12.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies from the lockfile
+        run: pnpm install --frozen-lockfile
+      - name: Install pinned Chromium and Linux dependencies
+        run: pnpm --filter @job-monitor/scraper exec playwright install --with-deps chromium
+      - name: Probe one source without persistence or email
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+        run: pnpm --filter @job-monitor/scraper live-smoke

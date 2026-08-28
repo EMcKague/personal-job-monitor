@@ -1,0 +1,55 @@
+[
+  {
+    "id": "lever-1001",
+    "hostedUrl": "https://jobs.lever.co/acme/lever-1001?lever-source=fixture",
+    "applyUrl": "https://jobs.lever.co/acme/lever-1001/apply",
+    "text": "Senior Web Engineer &amp; Developer Experience",
+    "categories": {
+      "location": "Salt Lake City, Utah",
+      "allLocations": ["Salt Lake City, Utah", "Remote - US"],
+      "commitment": "Full-time",
+      "team": "Engineering",
+      "department": "Product"
+    },
+    "country": "US",
+    "workplaceType": "hybrid",
+    "description": "<p>Build reliable web products.</p>",
+    "descriptionPlain": "Build reliable web products.",
+    "lists": [
+      {
+        "text": "Minimum requirements",
+        "content": "<li>TypeScript &amp; Node.js</li><li>Distributed systems</li>"
+      },
+      {
+        "text": "Nice to haves",
+        "content": "<li>Postgres</li>"
+      }
+    ],
+    "salaryRange": {
+      "currency": "usd",
+      "interval": "per-year-salary",
+      "min": 140000,
+      "max": 180000
+    },
+    "salaryDescriptionPlain": "$140,000-$180,000 per year"
+  },
+  {
+    "id": "lever-1002",
+    "hostedUrl": "https://jobs.lever.co/acme/lever-1002",
+    "applyUrl": "https://jobs.lever.co/acme/lever-1002/apply",
+    "text": "Software Developer",
+    "categories": {
+      "location": "Remote",
+      "allLocations": ["Remote"],
+      "commitment": "Full-time",
+      "team": "Engineering",
+      "department": "Technology"
+    },
+    "country": null,
+    "workplaceType": "remote",
+    "description": "<p>Ship customer-facing software.</p>",
+    "descriptionPlain": "Ship customer-facing software.",
+    "lists": [],
+    "salaryDescriptionPlain": "Competitive salary based on location and experience"
+  }
+]

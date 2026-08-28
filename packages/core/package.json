@@ -1,0 +1,22 @@
+{
+  "name": "@job-monitor/core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "cheerio": "1.2.0",
+    "ipaddr.js": "^2.5.0",
+    "sanitize-html": "2.17.7",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/sanitize-html": "^2.16.1"
+  }
+}

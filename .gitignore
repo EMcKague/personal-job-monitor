@@ -1,0 +1,13 @@
+.worktrees/
+node_modules/
+.next/
+dist/
+coverage/
+test-results/
+playwright-report/
+drizzle/meta/
+*.tsbuildinfo
+.env*
+!.env.example
+work/
+outputs/

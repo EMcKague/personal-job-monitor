@@ -1,0 +1,43 @@
+name: Browser job-board scan
+on:
+  schedule:
+    - cron: "0 6 * * *"
+      timezone: "America/Denver"
+    - cron: "0 17 * * *"
+      timezone: "America/Denver"
+  workflow_dispatch:
+    inputs:
+      source_id:
+        description: Optional source UUID
+        required: false
+        type: string
+concurrency:
+  group: browser-job-board-scan
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  scan:
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with: { version: 9.12.0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @job-monitor/scraper exec playwright install --with-deps chromium
+      - name: Run scheduled or all-source scan
+        if: ${{ inputs.source_id == '' }}
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          SCRAPER_INGEST_SECRET: ${{ secrets.SCRAPER_INGEST_SECRET }}
+        run: pnpm --filter @job-monitor/scraper scan
+      - name: Run one manually selected source
+        if: ${{ inputs.source_id != '' }}
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          SCRAPER_INGEST_SECRET: ${{ secrets.SCRAPER_INGEST_SECRET }}
+          SOURCE_ID: ${{ inputs.source_id }}
+        run: pnpm --filter @job-monitor/scraper scan --source-id="$SOURCE_ID"

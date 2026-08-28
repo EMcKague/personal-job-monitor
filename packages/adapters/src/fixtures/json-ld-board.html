@@ -1,0 +1,66 @@
+<!doctype html>
+<html>
+  <head>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": ["Thing", "JobPosting"],
+        "identifier": { "@type": "PropertyValue", "value": "job-123" },
+        "title": "Software Engineer II",
+        "url": "/jobs/job-123",
+        "description": "<h2>Minimum Qualifications</h2><p>TypeScript</p>",
+        "datePosted": "2026-08-20",
+        "validThrough": "2026-09-20T23:59:59Z",
+        "jobLocationType": "TELECOMMUTE",
+        "jobLocation": {
+          "@type": "Place",
+          "address": {
+            "@type": "PostalAddress",
+            "addressLocality": "Salt Lake City",
+            "addressRegion": "UT",
+            "addressCountry": "US"
+          }
+        },
+        "baseSalary": {
+          "@type": "MonetaryAmount",
+          "currency": "USD",
+          "value": {
+            "@type": "QuantitativeValue",
+            "minValue": 120000,
+            "maxValue": 160000,
+            "unitText": "YEAR"
+          }
+        }
+      }
+    </script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          { "@type": "Organization", "name": "Acme" },
+          {
+            "@type": "JobPosting",
+            "identifier": "job-124",
+            "title": "Web Developer",
+            "url": "https://careers.example.com/jobs/job-124",
+            "description": "Build accessible web experiences.",
+            "jobLocation": [
+              {
+                "@type": "Place",
+                "name": "Lehi, Utah",
+                "address": {
+                  "addressLocality": "Lehi",
+                  "addressRegion": "UT",
+                  "addressCountry": { "name": "US" }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+  </head>
+  <body>
+    <main>Open roles</main>
+  </body>
+</html>

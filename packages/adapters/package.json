@@ -1,0 +1,19 @@
+{
+  "name": "@job-monitor/adapters",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@job-monitor/core": "workspace:*",
+    "cheerio": "1.2.0",
+    "entities": "8.0.0",
+    "undici": "7.29.0"
+  }
+}

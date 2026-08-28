@@ -1,0 +1,2 @@
+DROP INDEX "jobs_source_canonical_url_uidx";--> statement-breakpoint
+CREATE UNIQUE INDEX "jobs_source_canonical_url_uidx" ON "jobs" USING btree ("source_id","canonical_url") WHERE "jobs"."source_job_id" is null;

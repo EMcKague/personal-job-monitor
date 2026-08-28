@@ -1,0 +1,17 @@
+{
+  "jobs": [
+    {
+      "id": 1001,
+      "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/1001?gh_src=fixture",
+      "title": "Senior Software Engineer &amp; Platform",
+      "location": {
+        "name": "Remote &amp; Salt Lake City, Utah"
+      },
+      "content": "&lt;h2&gt;Minimum Qualifications&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;TypeScript &amp;amp; Node.js&lt;/li&gt;&lt;/ul&gt;&lt;h2&gt;Nice to Haves&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;Postgres&lt;/li&gt;&lt;/ul&gt;",
+      "updated_at": "2026-08-25T17:30:00-06:00"
+    }
+  ],
+  "meta": {
+    "total": 1
+  }
+}
