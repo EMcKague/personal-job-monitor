@@ -1,6 +1,7 @@
 import type { DetectionResult } from "@job-monitor/adapters";
 import {
   findSourceWithCompanyById,
+  lockSourceUrlIdentity,
   lockSourceWithCompanyById,
   normalizeSourceUrl,
   updateCompany,
@@ -9,7 +10,7 @@ import {
   type Source,
   type SourceWithCompany,
 } from "@job-monitor/db";
-import type { ValidatedUrl } from "@job-monitor/core";
+import { LIGHTWEIGHT_SCAN_BUDGET_MS, type ValidatedUrl } from "@job-monitor/core";
 import type { ScanSummary } from "./run-lightweight-scan";
 
 export type SourceDetectionDependencies = {
@@ -103,6 +104,11 @@ export async function updateSourceFromUrlWithDependencies(
 
   return dependencies.db.transaction(async (transaction) => {
     const db = transaction as unknown as Database;
+    if (changedUrl) {
+      for (const identity of [...new Set([originalUrl, url])].sort()) {
+        await lockSourceUrlIdentity(db, identity);
+      }
+    }
     const current = await requiredLockedSource(db, input.sourceId);
     if ((await normalizeSourceUrl(db, current.url)) !== originalUrl) {
       throw new SourceManagementConflictError("Source changed while detection was running");
@@ -199,7 +205,7 @@ export async function scanSourceNowWithDependencies(
     slot: "manual",
     requestedSourceId: source.id,
     now: dependencies.now(),
-    deadlineMs: 240_000,
+    deadlineMs: LIGHTWEIGHT_SCAN_BUDGET_MS,
     concurrency: 1,
   });
   if (summary.skipped || (summary.sourcesSucceeded === 0 && summary.sourcesFailed === 0)) {

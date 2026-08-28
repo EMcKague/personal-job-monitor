@@ -1,5 +1,9 @@
 import {
   BrowserAssignmentsSchema,
+  BROWSER_MAX_CONCURRENCY,
+  BROWSER_RUN_BUDGET_MS,
+  BROWSER_SOURCE_BUDGET_MS,
+  BROWSER_WORK_BUDGET_MS,
   ScrapeResultSchema,
   WorkerSummarySchema,
   isTrustedScrapeResult,
@@ -7,15 +11,11 @@ import {
   type ScrapeResult,
   type SourceAssignment,
   type WorkerSummary,
+  browserSourceWorkBudgetMs,
 } from "@job-monitor/core";
 import pLimit from "p-limit";
 import type { ScraperApiClient } from "./api-client";
 import { BROWSER_ADAPTER_VERSION } from "./browser-adapter";
-
-const WORKER_CONCURRENCY = 2;
-const SOURCE_BUDGET_LIMIT_MS = 240_000;
-const RUN_BUDGET_MS = 20 * 60_000;
-const FINALIZATION_RESERVE_MS = 60_000;
 
 export interface WorkerClock {
   now(): number;
@@ -83,7 +83,7 @@ function isRetryable(result: ScrapeResult): boolean {
   return !result.complete && result.diagnostics.some(({ retryable }) => retryable);
 }
 
-type AbortReason = "source" | "run";
+type ScrapeAbortReason = "source" | "work" | "run";
 
 type OperationOutcome<T> =
   { type: "result"; value: T } | { type: "error"; error: unknown } | { type: "abort" };
@@ -118,40 +118,67 @@ async function processSource(
   source: SourceAssignment,
   input: RunBrowserScanInput,
   clock: WorkerClock,
+  workSignal: AbortSignal,
   runSignal: AbortSignal,
 ): Promise<boolean> {
+  if (workSignal.aborted || runSignal.aborted) return false;
   const startedAt = new Date(clock.now()).toISOString();
-  const controller = new AbortController();
-  let abortReason: AbortReason | null = null;
-  const abort = (reason: AbortReason): void => {
-    if (abortReason !== null) return;
-    abortReason = reason;
-    controller.abort();
+  const scrapeController = new AbortController();
+  const ingestController = new AbortController();
+  let scrapeAbortReason: ScrapeAbortReason | null = null;
+  const abortScrape = (reason: ScrapeAbortReason): void => {
+    if (scrapeAbortReason === null) scrapeAbortReason = reason;
+    scrapeController.abort();
   };
-  const onRunAbort = (): void => abort("run");
+  const onWorkAbort = (): void => abortScrape("work");
+  const onRunAbort = (): void => {
+    abortScrape("run");
+    ingestController.abort(runSignal.reason);
+  };
+  if (workSignal.aborted) onWorkAbort();
+  else workSignal.addEventListener("abort", onWorkAbort, { once: true });
   if (runSignal.aborted) onRunAbort();
   else runSignal.addEventListener("abort", onRunAbort, { once: true });
 
-  const sourceTimer = clock.setTimeout(
-    () => abort("source"),
-    Math.min(source.budgetMs, SOURCE_BUDGET_LIMIT_MS),
+  const totalBudgetMs = Math.min(source.budgetMs, BROWSER_SOURCE_BUDGET_MS);
+  const scrapeTimer = clock.setTimeout(
+    () => abortScrape("source"),
+    browserSourceWorkBudgetMs(totalBudgetMs),
   );
+  const totalTimer = clock.setTimeout(() => {
+    abortScrape("source");
+    ingestController.abort();
+  }, totalBudgetMs);
 
   try {
-    if (controller.signal.aborted) return false;
+    if (scrapeController.signal.aborted || ingestController.signal.aborted) return false;
     let finalResult: ScrapeResult | undefined;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const outcome = await settleBeforeAbort(
-        Promise.resolve().then(() => input.scrape(source, controller.signal)),
-        controller.signal,
+        Promise.resolve().then(() => input.scrape(source, scrapeController.signal)),
+        scrapeController.signal,
       );
-      if (outcome.type === "abort") return false;
+      if (outcome.type === "abort") {
+        if (scrapeAbortReason !== "source" || ingestController.signal.aborted) return false;
+        finalResult = syntheticResult(
+          source,
+          clock,
+          startedAt,
+          safeDiagnostic(
+            "time_budget_exceeded",
+            "The browser source exceeded its time budget.",
+            false,
+          ),
+        );
+        break;
+      }
       if (outcome.type === "error") throw outcome.error;
       finalResult = validatedResult(source, outcome.value, clock, startedAt);
-      if (attempt === 0 && isRetryable(finalResult) && !controller.signal.aborted) continue;
+      if (attempt === 0 && isRetryable(finalResult) && !scrapeController.signal.aborted) continue;
       break;
     }
-    if (finalResult === undefined || controller.signal.aborted) return false;
+    clock.clearTimeout(scrapeTimer);
+    if (finalResult === undefined || ingestController.signal.aborted) return false;
 
     const ingest = await settleBeforeAbort(
       Promise.resolve().then(() =>
@@ -161,15 +188,17 @@ async function processSource(
             sourceId: source.id,
             result: finalResult,
           },
-          { signal: controller.signal },
+          { signal: ingestController.signal },
         ),
       ),
-      controller.signal,
+      ingestController.signal,
     );
-    if (ingest.type !== "result" || controller.signal.aborted) return false;
+    if (ingest.type !== "result" || ingestController.signal.aborted) return false;
     return ingest.value.accepted && isTrustedScrapeResult(finalResult);
   } finally {
-    clock.clearTimeout(sourceTimer);
+    clock.clearTimeout(scrapeTimer);
+    clock.clearTimeout(totalTimer);
+    workSignal.removeEventListener("abort", onWorkAbort);
     runSignal.removeEventListener("abort", onRunAbort);
   }
 }
@@ -179,11 +208,8 @@ export async function runBrowserScan(input: RunBrowserScanInput): Promise<Worker
   const startedMs = clock.now();
   const runController = new AbortController();
   const workController = new AbortController();
-  const runTimer = clock.setTimeout(() => runController.abort(), RUN_BUDGET_MS);
-  const workTimer = clock.setTimeout(
-    () => workController.abort(),
-    RUN_BUDGET_MS - FINALIZATION_RESERVE_MS,
-  );
+  const runTimer = clock.setTimeout(() => runController.abort(), BROWSER_RUN_BUDGET_MS);
+  const workTimer = clock.setTimeout(() => workController.abort(), BROWSER_WORK_BUDGET_MS);
   const abortWorkFromRun = (): void => workController.abort(runController.signal.reason);
   runController.signal.addEventListener("abort", abortWorkFromRun, { once: true });
   let scanRunId: string | undefined;
@@ -212,10 +238,12 @@ export async function runBrowserScan(input: RunBrowserScanInput): Promise<Worker
       throw new Error("Browser assignment lease owner does not match the scan run");
     }
 
-    const limit = pLimit(WORKER_CONCURRENCY);
+    const limit = pLimit(BROWSER_MAX_CONCURRENCY);
     const settled = await Promise.allSettled(
       created.sources.map((source) =>
-        limit(() => processSource(source, input, clock, workController.signal)),
+        limit(() =>
+          processSource(source, input, clock, workController.signal, runController.signal),
+        ),
       ),
     );
     const internalFailure = settled.find(

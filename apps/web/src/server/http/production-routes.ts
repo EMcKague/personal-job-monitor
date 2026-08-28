@@ -7,6 +7,7 @@ import {
   createStaticHtmlAdapter,
 } from "@job-monitor/adapters";
 import { parseWebEnv, type WebEnv } from "@job-monitor/config";
+import { LIGHTWEIGHT_MAX_CONCURRENCY, LIGHTWEIGHT_SCAN_BUDGET_MS } from "@job-monitor/core";
 import {
   completeBrowserScanRun,
   createDatabase,
@@ -164,18 +165,20 @@ export async function handleLightweightCron(request: Request): Promise<Response>
       now,
       finalizeStaleRuns: ({ now }) =>
         finalizeStaleRuns({ now, ports: createDatabaseStaleRunPorts(db) }),
-      runLightweightScan: ({ trigger, slot, now }) =>
+      runLightweightScan: ({ trigger, slot, now, signal }) =>
         runLightweightScan({
           trigger,
           slot,
           now,
-          deadlineMs: 240_000,
-          concurrency: 3,
+          signal,
+          deadlineMs: LIGHTWEIGHT_SCAN_BUDGET_MS,
+          concurrency: LIGHTWEIGHT_MAX_CONCURRENCY,
           ports: createDatabaseScanPorts(db, { adapters }),
         }),
       isScanRunTerminal: (scanRunId) => isScanRunTerminal(db, scanRunId),
       finalizeImmediateBatch: (scanRunId) => finalizeImmediateBatch(db, scanRunId),
-      processNotificationOutbox: (now) => processNotificationOutbox(db, sender, now),
+      processNotificationOutbox: (now, options) =>
+        processNotificationOutbox(db, sender, now, undefined, options?.signal),
     })(request);
   });
 }

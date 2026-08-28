@@ -207,11 +207,20 @@ export async function processNotificationOutbox(
   sender: EmailSender,
   now: Date,
   clock: () => Date = () => new Date(),
+  signal?: AbortSignal,
 ): Promise<OutboxProcessSummary> {
+  const throwIfAborted = (): void => {
+    if (!signal?.aborted) return;
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException("Notification processing aborted", "AbortError");
+  };
+  throwIfAborted();
   const claimed = await claimOutbox(db, now, 10);
   const summary = { claimed: claimed.length, delivered: 0, failed: 0 };
 
   for (const row of claimed) {
+    throwIfAborted();
     if (!row.claimToken) throw new Error(`claimed outbox has no claim token: ${row.id}`);
     const context = historyContext(row);
     let recipient = snapshotRecipient(row);
@@ -225,8 +234,9 @@ export async function processNotificationOutbox(
       });
       const message = validatedMaterializedMessage(renewed);
       recipient = message.to;
-      result = await sender.send(message);
+      result = signal ? await sender.send(message, { signal }) : await sender.send(message);
     } catch (error) {
+      throwIfAborted();
       if (error instanceof OutboxClaimLostError) continue;
       const attempt = row.attempts + 1;
       const retryable = !(error instanceof EmailDeliveryError) || error.retryable;
@@ -247,6 +257,7 @@ export async function processNotificationOutbox(
       summary.failed += 1;
       continue;
     }
+    throwIfAborted();
     await recordOutboxDelivered(db, {
       outboxId: row.id,
       claimToken: row.claimToken,

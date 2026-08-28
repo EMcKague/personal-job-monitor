@@ -2,6 +2,18 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
+import {
+  BROWSER_ASSIGNMENT_LEASE_MS,
+  BROWSER_COMPLETION_RESERVE_MS,
+  BROWSER_RUN_BUDGET_MS,
+  BROWSER_SOURCE_BUDGET_MS,
+  BROWSER_SOURCE_INGEST_RESERVE_MS,
+  BROWSER_SOURCE_WORK_BUDGET_MS,
+  BROWSER_WORK_BUDGET_MS,
+  LIGHTWEIGHT_SCAN_BUDGET_MS,
+  LIGHTWEIGHT_SCAN_DURABLE_TAIL_RESERVE_MS,
+  LIGHTWEIGHT_SCAN_WORK_BUDGET_MS,
+} from "@job-monitor/core";
 
 const repositoryRoot = fileURLToPath(new URL("../../../../", import.meta.url));
 
@@ -133,6 +145,21 @@ describe("release deployment configuration", () => {
     expect([...new Set(referencedSecrets)].sort()).toEqual(["APP_URL", "SCRAPER_INGEST_SECRET"]);
   });
 
+  it("keeps one exact budget and lease relationship for both scan runtimes", () => {
+    expect(LIGHTWEIGHT_SCAN_BUDGET_MS).toBe(240_000);
+    expect(LIGHTWEIGHT_SCAN_WORK_BUDGET_MS).toBe(210_000);
+    expect(LIGHTWEIGHT_SCAN_WORK_BUDGET_MS + LIGHTWEIGHT_SCAN_DURABLE_TAIL_RESERVE_MS).toBe(
+      LIGHTWEIGHT_SCAN_BUDGET_MS,
+    );
+    expect(BROWSER_SOURCE_BUDGET_MS).toBe(240_000);
+    expect(BROWSER_SOURCE_WORK_BUDGET_MS).toBe(210_000);
+    expect(BROWSER_SOURCE_WORK_BUDGET_MS + BROWSER_SOURCE_INGEST_RESERVE_MS).toBe(
+      BROWSER_SOURCE_BUDGET_MS,
+    );
+    expect(BROWSER_WORK_BUDGET_MS + BROWSER_COMPLETION_RESERVE_MS).toBe(BROWSER_RUN_BUDGET_MS);
+    expect(BROWSER_ASSIGNMENT_LEASE_MS).toBe(BROWSER_RUN_BUDGET_MS + BROWSER_COMPLETION_RESERVE_MS);
+  });
+
   it("exposes deterministic root database and release-gate scripts", async () => {
     const manifest = await json("package.json");
     expect(record(manifest.scripts)).toMatchObject({
@@ -178,9 +205,12 @@ describe("release deployment configuration", () => {
     expect(selfHosting).toContain("sends no email");
     expect(selfHosting).toContain("ten-minute GitHub job hard cap");
     expect(selfHosting).not.toContain("eight-minute internal cap");
-    expect(operations).toContain(
-      "four-minute per-source cap within a 20-minute end-to-end worker deadline",
-    );
+    expect(operations).toContain("four-minute total budget: 210 seconds");
+    expect(operations).toContain("19 minutes for source work");
+    expect(operations).toContain("21-minute durable lease");
+    expect(operations).toContain("Two consecutive adapter/source `time_budget_exceeded`");
+    expect(selfHosting).toContain("210 seconds for adapter");
+    expect(selfHosting).toContain("30 seconds for durable");
     expect(operations).toContain("GitHub job has a 30-minute outer cap");
     expect(documentation).toContain("20 minutes × 2 runs/day × 31 days = 1,240 minutes/month");
     expect(documentation).toContain("760");

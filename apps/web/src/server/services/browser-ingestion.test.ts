@@ -273,6 +273,42 @@ describe("atomic browser scrape outcome", () => {
     });
   });
 
+  it("durably advances the repeated browser-budget guard and replays without double counting", async () => {
+    const fixture = await browserFixture("Atomic budget timeout", {
+      sourceStatus: "warning",
+      consecutiveFailures: 1,
+      consecutiveBudgetFailures: 1,
+    });
+    const result = scrapeResult(fixture.source.id, {
+      complete: false,
+      emptyResultConfirmed: false,
+      jobs: [],
+      diagnostics: [
+        {
+          category: "time_budget_exceeded",
+          message: "The browser source exceeded its time budget.",
+          retryable: false,
+        },
+      ],
+    });
+    const input = outcomeInput(fixture, result);
+
+    const first = await processBrowserScrapeResult(testDb, input);
+    const replay = await processBrowserScrapeResult(testDb, input);
+
+    expect(replay).toEqual(first);
+    expect(await testDb.$count(sourceScans)).toBe(1);
+    const storedSource = await loadSource(fixture.source.id);
+    expect(storedSource).toMatchObject({
+      status: "cost_blocked",
+      active: true,
+      consecutiveFailures: 2,
+      consecutiveBudgetFailures: 2,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+  });
+
   it("keeps a worker diagnostic matching failure prose accepted across sequential and concurrent HTTP replay", async () => {
     const fixture = await browserFixture("Worker prose collision");
     const result = scrapeResult(fixture.source.id, {
@@ -609,7 +645,8 @@ describe("atomic browser scrape outcome", () => {
       expect(storedSource).toMatchObject({
         status: "healthy",
         consecutiveFailures: 0,
-        leaseOwner: fixture.run.id,
+        leaseOwner: null,
+        leaseExpiresAt: null,
       });
     } finally {
       await ingester.close();
@@ -675,7 +712,8 @@ describe("atomic browser scrape outcome", () => {
       expect(storedSource).toMatchObject({
         status: "healthy",
         consecutiveFailures: 0,
-        leaseOwner: fixture.run.id,
+        leaseOwner: null,
+        leaseExpiresAt: null,
       });
     } finally {
       await recorder.close();

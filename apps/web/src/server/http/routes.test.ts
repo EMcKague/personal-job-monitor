@@ -1,10 +1,17 @@
-import type { ScrapeResult } from "@job-monitor/core";
+import {
+  BROWSER_ASSIGNMENT_LEASE_MS,
+  BROWSER_SOURCE_BUDGET_MS,
+  LIGHTWEIGHT_SCAN_BUDGET_MS,
+  type ScrapeResult,
+} from "@job-monitor/core";
 import {
   BrowserIngestionConflictError,
   completeBrowserScanRun,
   createCompany,
   createScanRun,
   createSource,
+  finalizeStaleBrowserRun,
+  ingestBrowserScrapeOutcome,
   leaseSources,
   recordSourceScan,
   type ScanRun,
@@ -24,6 +31,7 @@ import {
   type ScraperIngestDependencies,
   type ScraperSourcesDependencies,
 } from "./routes";
+import { nextSourceHealth } from "../services/source-health";
 
 const SCRAPER_SECRET = "scraper-secret-that-is-long-enough-for-tests";
 const CRON_SECRET = "cron-secret-that-is-long-enough-for-tests";
@@ -35,6 +43,10 @@ const MANUAL_ID = "30000000-0000-4000-8000-000000000001";
 const morning = new Date("2026-08-26T12:00:00.000Z");
 const evening = new Date("2026-08-26T23:00:00.000Z");
 const digestTime = new Date("2026-08-27T00:00:00.000Z");
+
+async function settlePromises(turns = 10): Promise<void> {
+  for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
+}
 
 function source(overrides: Partial<SourceWithCompany> = {}): SourceWithCompany {
   return {
@@ -451,7 +463,7 @@ describe("POST /api/internal/scraper/sources", () => {
           adapterType: "playwright",
           adapterConfig: { itemSelector: ".job" },
           leaseOwner: RUN_ID,
-          budgetMs: 240_000,
+          budgetMs: BROWSER_SOURCE_BUDGET_MS,
         },
       ],
     });
@@ -476,7 +488,7 @@ describe("POST /api/internal/scraper/sources", () => {
           requestedSourceId: SOURCE_ID,
           limit: 100,
           now: morning,
-          leaseMs: 300_000,
+          leaseMs: BROWSER_ASSIGNMENT_LEASE_MS,
         },
       },
     ]);
@@ -539,7 +551,7 @@ describe("POST /api/internal/scraper/sources", () => {
           adapterType: "playwright",
           adapterConfig: { itemSelector: ".job" },
           leaseOwner: RUN_ID,
-          budgetMs: 240_000,
+          budgetMs: BROWSER_SOURCE_BUDGET_MS,
         },
       ],
     });
@@ -549,7 +561,7 @@ describe("POST /api/internal/scraper/sources", () => {
       requestedSourceId: SOURCE_ID,
       limit: 100,
       now: morning,
-      leaseMs: 300_000,
+      leaseMs: BROWSER_ASSIGNMENT_LEASE_MS,
     });
   });
 
@@ -967,6 +979,72 @@ describe("protected cron routes", () => {
     expect(slots).toEqual(["evening-scan"]);
   });
 
+  it("forwards the request cancellation signal into lightweight scan orchestration", async () => {
+    let scanSignal: AbortSignal | undefined;
+    const handler = createLightweightCronHandler(
+      lightweightDependencies({
+        runLightweightScan: async (input) => {
+          scanSignal = (input as typeof input & { signal?: AbortSignal }).signal;
+          return {
+            scanRunId: RUN_ID,
+            skipped: false,
+            sourcesSucceeded: 0,
+            sourcesFailed: 0,
+            newApplyNowJobIds: [],
+            newGoalJobIds: [],
+          };
+        },
+      }),
+    );
+    const controller = new AbortController();
+    const request = new Request("https://monitor.example.com/api/cron/scan-lightweight", {
+      headers: { authorization: `Bearer ${CRON_SECRET}` },
+      signal: controller.signal,
+    });
+
+    const response = await handler(request);
+
+    expect(response.status).toBe(200);
+    expect(scanSignal).toBe(request.signal);
+  });
+
+  it("aborts a hanging notification tail at the total lightweight lifecycle deadline", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(morning);
+    let releaseOutbox: (() => void) | undefined;
+    let outboxSignal: AbortSignal | undefined;
+    let state: "pending" | "resolved" = "pending";
+    const hangingOutbox = new Promise<void>((resolve) => {
+      releaseOutbox = resolve;
+    });
+    const processNotificationOutbox = (async (_now: Date, options?: { signal?: AbortSignal }) => {
+      outboxSignal = options?.signal;
+      await hangingOutbox;
+      return { claimed: 0, delivered: 0, failed: 0 };
+    }) as unknown as LightweightCronDependencies["processNotificationOutbox"];
+    const handler = createLightweightCronHandler(
+      lightweightDependencies({ processNotificationOutbox }),
+    );
+
+    try {
+      const running = handler(cron("/api/cron/scan-lightweight")).then((response) => {
+        state = "resolved";
+        return response;
+      });
+      await settlePromises();
+
+      await vi.advanceTimersByTimeAsync(LIGHTWEIGHT_SCAN_BUDGET_MS);
+      await settlePromises();
+
+      expect(state).toBe("resolved");
+      expect(outboxSignal?.aborted).toBe(true);
+      await expect(running).resolves.toMatchObject({ status: 500 });
+    } finally {
+      releaseOutbox?.();
+      vi.useRealTimers();
+    }
+  });
+
   it("repairs a terminal duplicate by finalizing its immediate batch before outbox processing", async () => {
     const order: string[] = [];
     const handler = createLightweightCronHandler(
@@ -1163,6 +1241,160 @@ describe("durable browser completion boundary", () => {
         expectedSources: 0,
       }),
     ).resolves.toMatchObject({ created: false, run: { id: firstBody.scanRunId } });
+  });
+
+  it("accepts a later queued source result while the bounded browser worker can still run", async () => {
+    const company = await createCompany(testDb, {
+      name: "Late queued browser result",
+      kind: "standard",
+    });
+    const sourceRow = await createSource(testDb, {
+      companyId: company.id,
+      name: "Late queued browser result jobs",
+      url: "https://example.com/late-queued-browser-result",
+      adapterType: "playwright",
+      runtime: "github_actions",
+    });
+    const sourcesHandler = createScraperSourcesHandler(
+      sourceDependencies({
+        createScanRun: (input) => createScanRun(testDb, input),
+        leaseSources: (input) => leaseSources(testDb, input),
+      }),
+    );
+    const assigned = await sourcesHandler(
+      post("/api/internal/scraper/sources", {
+        trigger: "manual",
+        requestedSourceId: sourceRow.id,
+      }),
+    );
+    const body = (await responseJson(assigned)) as { scanRunId: string };
+    const lateQueuedAt = new Date(morning.getTime() + 19 * 60_000);
+
+    await expect(
+      ingestBrowserScrapeOutcome(testDb, {
+        scanRunId: body.scanRunId,
+        sourceId: sourceRow.id,
+        result: scrapeResult({ sourceId: sourceRow.id }),
+        observedAt: lateQueuedAt,
+        transitionHealth: nextSourceHealth,
+      }),
+    ).resolves.toMatchObject({
+      outcome: "accepted",
+      summary: { discovered: 0, inactivated: 0 },
+    });
+  });
+
+  it("releases unprocessed assignments when browser completion terminalizes the run", async () => {
+    const company = await createCompany(testDb, {
+      name: "Browser completion lease release",
+      kind: "standard",
+    });
+    const sourceRow = await createSource(testDb, {
+      companyId: company.id,
+      name: "Browser completion lease release jobs",
+      url: "https://example.com/browser-completion-lease-release",
+      adapterType: "playwright",
+      runtime: "github_actions",
+    });
+    const sourcesHandler = createScraperSourcesHandler(
+      sourceDependencies({
+        createScanRun: (input) => createScanRun(testDb, input),
+        leaseSources: (input) => leaseSources(testDb, input),
+      }),
+    );
+    const assigned = await sourcesHandler(
+      post("/api/internal/scraper/sources", {
+        trigger: "manual",
+        requestedSourceId: sourceRow.id,
+      }),
+    );
+    const body = (await responseJson(assigned)) as { scanRunId: string };
+    await completeBrowserScanRun(testDb, {
+      id: body.scanRunId,
+      finishedAt: new Date(morning.getTime() + 10_000),
+    });
+    const replacement = await createScanRun(testDb, {
+      idempotencyKey: "browser:manual:after-completion",
+      runtime: "github_actions",
+      trigger: "manual",
+      slot: "manual",
+      startedAt: new Date(morning.getTime() + 11_000),
+      expectedSources: 0,
+    });
+
+    await expect(
+      leaseSources(testDb, {
+        runtime: "github_actions",
+        scanRunId: replacement.run.id,
+        requestedSourceId: sourceRow.id,
+        limit: 1,
+        now: new Date(morning.getTime() + 11_000),
+        leaseMs: 60_000,
+      }),
+    ).resolves.toMatchObject([{ id: sourceRow.id }]);
+  });
+
+  it("rejects an old result and makes its source reclaimable after stale finalization", async () => {
+    const company = await createCompany(testDb, {
+      name: "Expired browser assignment",
+      kind: "standard",
+    });
+    const sourceRow = await createSource(testDb, {
+      companyId: company.id,
+      name: "Expired browser assignment jobs",
+      url: "https://example.com/expired-browser-assignment",
+      adapterType: "playwright",
+      runtime: "github_actions",
+    });
+    const sourcesHandler = createScraperSourcesHandler(
+      sourceDependencies({
+        createScanRun: (input) => createScanRun(testDb, input),
+        leaseSources: (input) => leaseSources(testDb, input),
+      }),
+    );
+    const assigned = await sourcesHandler(
+      post("/api/internal/scraper/sources", {
+        trigger: "manual",
+        requestedSourceId: sourceRow.id,
+      }),
+    );
+    const body = (await responseJson(assigned)) as { scanRunId: string };
+    const afterLeaseReserve = new Date(morning.getTime() + 21 * 60_000 + 1);
+
+    await expect(
+      finalizeStaleBrowserRun(testDb, {
+        scanRunId: body.scanRunId,
+        now: afterLeaseReserve,
+      }),
+    ).resolves.toMatchObject({ finalized: true });
+    await expect(
+      ingestBrowserScrapeOutcome(testDb, {
+        scanRunId: body.scanRunId,
+        sourceId: sourceRow.id,
+        result: scrapeResult({ sourceId: sourceRow.id }),
+        observedAt: afterLeaseReserve,
+        transitionHealth: nextSourceHealth,
+      }),
+    ).rejects.toMatchObject({ code: "scan_already_finalized" });
+
+    const replacement = await createScanRun(testDb, {
+      idempotencyKey: "browser:manual:after-stale-finalization",
+      runtime: "github_actions",
+      trigger: "manual",
+      slot: "manual",
+      startedAt: afterLeaseReserve,
+      expectedSources: 0,
+    });
+    await expect(
+      leaseSources(testDb, {
+        runtime: "github_actions",
+        scanRunId: replacement.run.id,
+        requestedSourceId: sourceRow.id,
+        limit: 1,
+        now: afterLeaseReserve,
+        leaseMs: 60_000,
+      }),
+    ).resolves.toMatchObject([{ id: sourceRow.id }]);
   });
 
   it("derives partial status and source counts from durable assignments and source scans", async () => {

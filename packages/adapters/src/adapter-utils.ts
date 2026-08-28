@@ -153,12 +153,14 @@ export async function scrapeJsonEndpoint(input: {
   adapterVersion: string;
   endpoint: string | (() => string);
   mapPayload(payload: unknown): ScrapedJob[];
+  signal?: AbortSignal;
 }): Promise<ScrapeResult> {
   const startedAt = new Date().toISOString();
   try {
     const endpoint = typeof input.endpoint === "function" ? input.endpoint() : input.endpoint;
     const response = await input.fetch(endpoint, {
       headers: { accept: "application/json" },
+      ...(input.signal ? { signal: input.signal } : {}),
     });
     if (!response.ok) {
       const rateLimited = response.status === 429;

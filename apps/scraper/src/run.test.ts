@@ -273,10 +273,28 @@ describe("browser worker orchestration", () => {
     expect(base.completions).toHaveLength(1);
   });
 
-  it("aborts one source at the exact four-minute end-to-end assignment budget", async () => {
+  it("reserves an API tail and ingests a synthetic budget result when scraping times out", async () => {
     const clock = new ManualClock();
     const source = assignment(0);
     const base = apiClient(assignments([source]));
+    const ingested: Array<{
+      result: ScrapeResult;
+      signalWasLive: boolean;
+    }> = [];
+    base.api.ingest = async (input, options) => {
+      ingested.push({ result: input.result, signalWasLive: options?.signal?.aborted === false });
+      return {
+        accepted: true,
+        summary: {
+          discovered: 0,
+          updated: 0,
+          inactivated: 0,
+          reactivated: 0,
+          newApplyNowJobIds: [],
+          newGoalJobIds: [],
+        },
+      };
+    };
     let aborted = false;
     const pending = runBrowserScan({
       trigger: "manual",
@@ -291,13 +309,114 @@ describe("browser worker orchestration", () => {
     });
 
     await settle();
-    clock.advance(240_000);
+    clock.advance(210_000);
+    await settle();
+    clock.advance(30_000);
     const summary = await pending;
 
     expect(aborted).toBe(true);
-    expect(summary).toEqual({ succeeded: 0, failed: 1, durationMs: 240_000 });
-    expect(base.ingested).toEqual([]);
+    expect(ingested).toEqual([
+      {
+        signalWasLive: true,
+        result: expect.objectContaining({
+          sourceId: source.id,
+          complete: false,
+          emptyResultConfirmed: false,
+          jobs: [],
+          diagnostics: [
+            {
+              category: "time_budget_exceeded",
+              message: "The browser source exceeded its time budget.",
+              retryable: false,
+            },
+          ],
+        }),
+      },
+    ]);
+    expect(summary).toEqual({ succeeded: 0, failed: 1, durationMs: 210_000 });
     expect(base.completions).toHaveLength(1);
+    expect(base.completions[0]?.workerSummary).toEqual(summary);
+  });
+
+  it("uses at most one retry before timeout ingestion", async () => {
+    const clock = new ManualClock();
+    const source = assignment(0);
+    const base = apiClient(assignments([source]));
+    const results: ScrapeResult[] = [];
+    let attempts = 0;
+    base.api.ingest = async (input) => {
+      results.push(input.result);
+      return {
+        accepted: true,
+        summary: {
+          discovered: 0,
+          updated: 0,
+          inactivated: 0,
+          reactivated: 0,
+          newApplyNowJobIds: [],
+          newGoalJobIds: [],
+        },
+      };
+    };
+    const pending = runBrowserScan({
+      trigger: "manual",
+      api: base.api,
+      clock,
+      scrape: async (value, signal) => {
+        attempts += 1;
+        if (attempts === 1) return incompleteResult(value);
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+        return scrapeResult(value);
+      },
+    });
+
+    await settle();
+    clock.advance(210_000);
+    await settle();
+    clock.advance(30_000);
+    const summary = await pending;
+
+    expect(attempts).toBe(2);
+    expect(results).toHaveLength(1);
+    expect(results[0]?.diagnostics).toEqual([
+      {
+        category: "time_budget_exceeded",
+        message: "The browser source exceeded its time budget.",
+        retryable: false,
+      },
+    ]);
+    expect(summary).toEqual({ succeeded: 0, failed: 1, durationMs: 210_000 });
+  });
+
+  it("records timeout ingest failure in the completion summary without retrying the API call", async () => {
+    const clock = new ManualClock();
+    const source = assignment(0);
+    const base = apiClient(assignments([source]));
+    let ingestAttempts = 0;
+    base.api.ingest = async () => {
+      ingestAttempts += 1;
+      throw new Error("API unavailable");
+    };
+    const pending = runBrowserScan({
+      trigger: "manual",
+      api: base.api,
+      clock,
+      scrape: async (_value, signal) => {
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+        return scrapeResult(source);
+      },
+    });
+
+    await settle();
+    clock.advance(210_000);
+    await settle();
+    clock.advance(30_000);
+    const summary = await pending;
+
+    expect(ingestAttempts).toBe(1);
+    expect(summary).toEqual({ succeeded: 0, failed: 1, durationMs: 210_000 });
+    expect(base.completions).toHaveLength(1);
+    expect(base.completions[0]?.workerSummary).toEqual(summary);
   });
 
   it("keeps the four-minute source deadline active through its ingest tail", async () => {
@@ -368,6 +487,57 @@ describe("browser worker orchestration", () => {
 
     expect(completionCountBeforeDeadline).toBe(1);
     expect(completionTimes[0]! - START_MS).toBeLessThan(1_200_000);
+  });
+
+  it("uses the worker cutoff as a neutral stop and does not timeout-ingest queued sources", async () => {
+    const clock = new ManualClock();
+    const sources = Array.from({ length: 20 }, (_, index) => assignment(index));
+    const started: string[] = [];
+    const timeoutResults: ScrapeResult[] = [];
+    const base = apiClient(assignments(sources));
+    base.api.ingest = async (input) => {
+      timeoutResults.push(input.result);
+      return {
+        accepted: true,
+        summary: {
+          discovered: 0,
+          updated: 0,
+          inactivated: 0,
+          reactivated: 0,
+          newApplyNowJobIds: [],
+          newGoalJobIds: [],
+        },
+      };
+    };
+    const pending = runBrowserScan({
+      trigger: "manual",
+      api: base.api,
+      clock,
+      scrape: async (source) => {
+        started.push(source.id);
+        return await new Promise<ScrapeResult>(() => undefined);
+      },
+    });
+
+    await settle();
+    for (let batch = 0; batch < 5; batch += 1) {
+      clock.advance(210_000);
+      await settle();
+    }
+    clock.advance(90_000);
+    await settle();
+    const summary = await pending;
+
+    expect(started).toHaveLength(12);
+    expect(timeoutResults).toHaveLength(10);
+    expect(
+      timeoutResults.every(
+        ({ diagnostics }) => diagnostics[0]?.category === "time_budget_exceeded",
+      ),
+    ).toBe(true);
+    expect(summary).toEqual({ succeeded: 0, failed: 20, durationMs: 1_140_000 });
+    expect(base.completions).toHaveLength(1);
+    expect(base.completions[0]?.workerSummary).toEqual(summary);
   });
 
   it("passes the end-to-end deadline through create and an open completion tail", async () => {

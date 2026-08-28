@@ -219,10 +219,11 @@ export function createAshbyAdapter(fetch: SafeFetch): SourceAdapter {
             adapterConfig: { board },
           };
     },
-    async scrape(source) {
+    async scrape(source, context) {
       return scrapeJsonEndpoint({
         fetch,
         source,
+        ...(context?.signal ? { signal: context.signal } : {}),
         adapterVersion: ADAPTER_VERSION,
         endpoint: () =>
           `https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(configIdentifier(source, "board", HOSTNAME))}?includeCompensation=true`,

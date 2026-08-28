@@ -1,6 +1,8 @@
 import { detectSource, parseStaticHtml, type StaticHtmlConfig } from "@job-monitor/adapters";
 import {
+  BROWSER_SOURCE_BUDGET_MS,
   ScrapeResultSchema,
+  browserSourceWorkBudgetMs,
   normalizeCanonicalJobUrl,
   type Diagnostic,
   type ScrapedJob,
@@ -15,7 +17,6 @@ import {
 
 export const BROWSER_ADAPTER_VERSION = "playwright-v1";
 const PAGE_LIMIT = 25;
-const SOURCE_BUDGET_LIMIT_MS = 240_000;
 const NAVIGATION_TIMEOUT_MS = 30_000;
 const RENDER_WAIT_MS = 2_000;
 
@@ -397,7 +398,8 @@ async function runAdapter(
 ): Promise<ScrapeResult> {
   const startedAt = new Date().toISOString();
   const startedMs = Date.now();
-  const deadline = startedMs + Math.min(assignment.budgetMs, SOURCE_BUDGET_LIMIT_MS);
+  const deadline =
+    startedMs + browserSourceWorkBudgetMs(Math.min(assignment.budgetMs, BROWSER_SOURCE_BUDGET_MS));
   const budgetController = new AbortController();
   let budgetExpired = false;
   let context: BrowserContext | undefined;

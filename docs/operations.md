@@ -46,8 +46,9 @@ Diagnostics intentionally do not include response bodies, headers, credentials, 
 ## Manual scans and live smoke
 
 - **Scan now** exists only for active lightweight (`vercel`) sources in healthy/warning/failing
-  states. It runs only that source with the same 240-second deadline and persistence boundary as
-  scheduled scanning. A terminal run finalizes and drains its immediate batch.
+  states. It runs only that source with the same 240-second total budget as scheduled scanning:
+  210 seconds for adapter work and retries, followed by a 30-second durable
+  persistence/finalization/outbox reserve. A terminal run finalizes and drains its immediate batch.
 - For a browser source, dispatch **Browser job-board scan** with its source UUID. The worker receives
   only the bounded assignment needed to scrape it and posts through bearer-protected APIs.
 - Use **Read-only live source smoke** to probe one public HTTPS URL without database or email
@@ -59,10 +60,29 @@ or workflow input.
 ## Retry and recovery behavior
 
 - A retryable lightweight adapter failure gets one retry (two total attempts) with bounded jitter.
-  Policy/CAPTCHA and budget categories are not retried as ordinary transient failures.
-- Browser source work has a four-minute per-source cap within a 20-minute end-to-end worker deadline.
-  Completion reserves time to persist the terminal result. The GitHub job has a 30-minute outer cap
-  for checkout, install, worker execution, and cleanup.
+  Policy/CAPTCHA and budget categories are not retried as ordinary transient failures. The
+  lightweight work cutoff aborts in-flight ATS/static requests and response-body reads; no retry may
+  start after it. Sources not started or interrupted by this global cutoff receive a durable neutral
+  outcome, so the shared run limit cannot make a source `cost_blocked`.
+- Scheduled lightweight scans use a 240-second total budget: 210 seconds for adapter work and a
+  30-second durable tail for source failure persistence, lease release, scan finalization, immediate
+  batch creation, and outbox processing. Concurrency is at most three, each network attempt remains
+  capped at 20 seconds, and source leases are five minutes. Vercel's function ceiling remains 300
+  seconds.
+- Browser sources use a four-minute total budget: 210 seconds for browser work/retry and a 30-second
+  protected-ingest/cleanup tail. If source work expires, the worker posts one replay-safe incomplete
+  result with zero invented jobs and `time_budget_exceeded`; an API failure is recorded in the final
+  worker summary and is not retried without a new run.
+- A browser run uses 19 minutes for source work inside its 20-minute worker budget, reserving the
+  final minute for completion. All assignments receive a 21-minute durable lease, covering the
+  complete 20-minute run plus the completion reserve. Normal completion and stale finalization clear
+  leases still owned by the run; after expiry, old ingestion is rejected and the source is
+  reclaimable. The GitHub job has a 30-minute outer cap for checkout, install, worker execution, and
+  cleanup.
+- Two consecutive adapter/source `time_budget_exceeded` outcomes make that source `cost_blocked`
+  and therefore ineligible for automatic leasing; the independent `active` flag is not rewritten.
+  Overall lightweight/browser run cutoffs are neutral and do not advance this counter. Re-enable
+  only through the documented reset/override flow; do not raise the caps past the $0 design.
 - The next scheduled maintenance pass finalizes stale browser runs from durable source outcomes and
   releases any legitimate immediate batch.
 - Notification delivery uses a durable, immutable message snapshot and idempotency key. Failures are
@@ -192,6 +212,8 @@ It may contain copyrighted job text even though it contains no application secre
 ## Routine checks
 
 - Daily: confirm the digest arrived and source-health totals are plausible.
+- Digest health counts every nonarchived source, including inactive unsupported/policy/cost-blocked
+  sources; archived sources are intentionally absent.
 - Weekly: inspect failing/policy/cost-blocked sources, terminal notifications, GitHub minutes, Neon
   storage/compute, Resend sends, and Vercel usage.
 - After dependency or platform changes: run the complete serial test/build/E2E gate and one read-only

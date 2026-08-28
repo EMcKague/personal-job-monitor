@@ -5,6 +5,9 @@ import {
   BrowserIngestRequestSchema,
   BrowserIngestResponseSchema,
   BrowserSourcesRequestSchema,
+  BROWSER_ASSIGNMENT_LEASE_MS,
+  BROWSER_SOURCE_BUDGET_MS,
+  LIGHTWEIGHT_SCAN_BUDGET_MS,
   isDenverSlot,
   scheduleKey,
   type IngestSummary,
@@ -30,8 +33,6 @@ import {
 const SMALL_BODY_LIMIT = 64 * 1024;
 const INGEST_BODY_LIMIT = 10 * 1024 * 1024;
 const SOURCE_LIMIT = 100;
-const SOURCE_LEASE_MS = 300_000;
-const BROWSER_BUDGET_MS = 240_000;
 
 type SafeSchema<T> = {
   safeParse(input: unknown): { success: true; data: T } | { success: false };
@@ -170,7 +171,7 @@ function assignment(row: SourceWithCompany, scanRunId: string): SourceAssignment
     adapterType: row.adapterType,
     adapterConfig: row.adapterConfig,
     leaseOwner: scanRunId,
-    budgetMs: BROWSER_BUDGET_MS,
+    budgetMs: BROWSER_SOURCE_BUDGET_MS,
   };
 }
 
@@ -204,7 +205,7 @@ export function createScraperSourcesHandler(dependencies: ScraperSourcesDependen
           : { requestedSourceId: body.requestedSourceId }),
         limit: SOURCE_LIMIT,
         now,
-        leaseMs: SOURCE_LEASE_MS,
+        leaseMs: BROWSER_ASSIGNMENT_LEASE_MS,
       };
       const leased = created.created
         ? await dependencies.leaseSources({ runtime: "github_actions", ...sourceRequest })
@@ -283,11 +284,37 @@ export type LightweightCronDependencies = {
     trigger: "schedule";
     slot: "morning-scan" | "evening-scan";
     now: Date;
+    signal: AbortSignal;
   }): Promise<ScanSummary>;
   isScanRunTerminal(scanRunId: string): Promise<boolean>;
   finalizeImmediateBatch(scanRunId: string): Promise<void>;
-  processNotificationOutbox(now: Date): Promise<OutboxProcessSummary>;
+  processNotificationOutbox(
+    now: Date,
+    options?: { signal?: AbortSignal },
+  ): Promise<OutboxProcessSummary>;
 };
+
+class LightweightLifecycleDeadlineError extends Error {
+  constructor() {
+    super("Lightweight lifecycle deadline reached");
+    this.name = "LightweightLifecycleDeadlineError";
+  }
+}
+
+async function runWithinLifecycle<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
+  if (signal.aborted) throw new LightweightLifecycleDeadlineError();
+  let rejectAbort: ((error: LightweightLifecycleDeadlineError) => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject;
+  });
+  const abort = () => rejectAbort?.(new LightweightLifecycleDeadlineError());
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([Promise.resolve().then(operation), aborted]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
 
 export function createLightweightCronHandler(dependencies: LightweightCronDependencies) {
   return (request: Request): Promise<Response> =>
@@ -298,13 +325,40 @@ export function createLightweightCronHandler(dependencies: LightweightCronDepend
       if (slot === null) {
         return jsonResponse({ skipped: true, reason: "outside_local_slot" });
       }
-      await dependencies.finalizeStaleRuns({ now });
-      const summary = await dependencies.runLightweightScan({ trigger: "schedule", slot, now });
-      const terminal =
-        !summary.skipped || (await dependencies.isScanRunTerminal(summary.scanRunId));
-      if (terminal) await dependencies.finalizeImmediateBatch(summary.scanRunId);
-      const notifications = await dependencies.processNotificationOutbox(now);
-      return jsonResponse({ ...summary, notifications });
+      const lifecycleController = new AbortController();
+      const lifecycleTimer = setTimeout(
+        () => lifecycleController.abort(new LightweightLifecycleDeadlineError()),
+        LIGHTWEIGHT_SCAN_BUDGET_MS,
+      );
+      try {
+        await runWithinLifecycle(lifecycleController.signal, () =>
+          dependencies.finalizeStaleRuns({ now }),
+        );
+        const summary = await runWithinLifecycle(lifecycleController.signal, () =>
+          dependencies.runLightweightScan({
+            trigger: "schedule",
+            slot,
+            now,
+            signal: request.signal,
+          }),
+        );
+        const terminal =
+          !summary.skipped ||
+          (await runWithinLifecycle(lifecycleController.signal, () =>
+            dependencies.isScanRunTerminal(summary.scanRunId),
+          ));
+        if (terminal) {
+          await runWithinLifecycle(lifecycleController.signal, () =>
+            dependencies.finalizeImmediateBatch(summary.scanRunId),
+          );
+        }
+        const notifications = await runWithinLifecycle(lifecycleController.signal, () =>
+          dependencies.processNotificationOutbox(now, { signal: lifecycleController.signal }),
+        );
+        return jsonResponse({ ...summary, notifications });
+      } finally {
+        clearTimeout(lifecycleTimer);
+      }
     });
 }
 

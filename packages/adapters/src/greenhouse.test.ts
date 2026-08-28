@@ -94,6 +94,43 @@ describe("Greenhouse adapter", () => {
     expect(ScrapeResultSchema.safeParse(result).success).toBe(true);
   });
 
+  it("forwards caller cancellation into a hanging ATS request", async () => {
+    let requestSignal: AbortSignal | undefined;
+    let releaseRequest: (() => void) | undefined;
+    const blockedFetch: SafeFetch = async (_url, init) =>
+      await new Promise<Response>((resolve, reject) => {
+        requestSignal = init?.signal ?? undefined;
+        const abort = () =>
+          reject(requestSignal?.reason ?? new DOMException("aborted", "AbortError"));
+        requestSignal?.addEventListener("abort", abort, { once: true });
+        releaseRequest = () => {
+          requestSignal?.removeEventListener("abort", abort);
+          resolve(new Response(JSON.stringify(emptyFixture)));
+        };
+      });
+    const controller = new AbortController();
+    const adapter = createGreenhouseAdapter(blockedFetch);
+    const scrape = adapter.scrape as unknown as (
+      input: SourceConfig,
+      context: { signal: AbortSignal },
+    ) => Promise<ReturnType<typeof ScrapeResultSchema.parse>>;
+
+    const running = scrape(source, { signal: controller.signal });
+    await Promise.resolve();
+    controller.abort(new DOMException("scan deadline reached", "AbortError"));
+    await Promise.resolve();
+    const propagatedBeforeRelease = requestSignal?.aborted ?? false;
+    releaseRequest?.();
+    const result = await running;
+
+    expect(propagatedBeforeRelease).toBe(true);
+    expect(result).toMatchObject({
+      complete: false,
+      emptyResultConfirmed: false,
+      jobs: [],
+    });
+  });
+
   it("confirms an authoritative valid empty jobs array", async () => {
     const result = await createGreenhouseAdapter(jsonFetch(emptyFixture).fetch).scrape(source);
 

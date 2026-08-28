@@ -169,10 +169,11 @@ export function createLeverAdapter(fetch: SafeFetch): SourceAdapter {
             adapterConfig: { site },
           };
     },
-    async scrape(source) {
+    async scrape(source, context) {
       return scrapeJsonEndpoint({
         fetch,
         source,
+        ...(context?.signal ? { signal: context.signal } : {}),
         adapterVersion: ADAPTER_VERSION,
         endpoint: () =>
           `https://api.lever.co/v0/postings/${encodeURIComponent(configIdentifier(source, "site", HOSTNAME))}?mode=json`,

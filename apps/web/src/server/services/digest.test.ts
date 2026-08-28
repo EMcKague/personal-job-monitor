@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { DetectionResult } from "@job-monitor/adapters";
+import type { ValidatedUrl } from "@job-monitor/core";
 import {
   archiveSource,
   createCompany,
@@ -12,6 +14,7 @@ import {
 } from "@job-monitor/db";
 import { applyMigrations, testDb, truncateAll } from "../../../../../scripts/test-database";
 import { buildAndQueueDigest } from "./digest";
+import { createSourceFromUrlWithDependencies } from "./create-source";
 
 const now = new Date("2026-08-27T00:10:00.000Z");
 const previousDigestAt = new Date("2026-08-26T18:00:00.000Z");
@@ -367,5 +370,166 @@ describe("buildAndQueueDigest", () => {
         dashboardUrl.startsWith("https://monitor.example.com/sources/"),
       ),
     ).toBe(true);
+  });
+
+  it("includes realistically onboarded inactive unsupported sources but excludes archived sources", async () => {
+    const classificationDiagnostics = [
+      {
+        category: "captcha_detected" as const,
+        message: "Human verification is required.",
+        retryable: false,
+      },
+    ];
+    const detection: DetectionResult = {
+      adapterType: "unsupported",
+      runtime: "vercel",
+      confidence: "high",
+      adapterConfig: {},
+      diagnostics: classificationDiagnostics,
+    };
+    const unsupported = await createSourceFromUrlWithDependencies(
+      {
+        companyName: "Unsupported Company",
+        companyKind: "standard",
+        sourceName: "Unsupported careers",
+        url: "https://unsupported.example.com/jobs",
+      },
+      {
+        db: testDb,
+        validateUrl: async (value): Promise<ValidatedUrl> => {
+          const url = new URL(value);
+          return { url, hostname: url.hostname, addresses: ["8.8.8.8"] };
+        },
+        detect: async () => detection,
+      },
+    );
+    expect(unsupported).toMatchObject({ active: false, status: "unsupported" });
+
+    const archivedCompany = await createCompany(testDb, {
+      name: "Archived unsupported control",
+      kind: "standard",
+    });
+    const archived = await createSource(testDb, {
+      companyId: archivedCompany.id,
+      name: "archived failing source",
+      url: "https://unsupported.example.com/archived",
+      adapterType: "static-html",
+      runtime: "vercel",
+      status: "failing",
+      active: false,
+      classificationDiagnostics: [
+        { category: "markup_changed", message: "must not appear", retryable: false },
+      ],
+    });
+    await archiveSource(testDb, archived.id, now);
+
+    const queued = await buildAndQueueDigest(testDb, { now });
+    const row = (await testDb.select().from(notificationOutbox)).find(
+      ({ id }) => id === queued.outboxId,
+    );
+    const payload = row?.payload as {
+      sourceHealth: Record<string, number>;
+      unhealthySources: Array<{
+        company: string;
+        source: string;
+        status: string;
+        diagnostics: string[];
+      }>;
+    };
+
+    expect(payload.sourceHealth).toEqual({
+      healthy: 0,
+      warning: 0,
+      failing: 0,
+      unsupported: 1,
+      policy_blocked: 0,
+      cost_blocked: 0,
+      paused: 0,
+    });
+    expect(payload.unhealthySources).toEqual([
+      expect.objectContaining({
+        company: "Unsupported Company",
+        source: "Unsupported careers",
+        status: "unsupported",
+        diagnostics: ["Human verification is required."],
+      }),
+    ]);
+  });
+
+  it("falls back from empty latest-scan diagnostics while nonempty scan diagnostics still win", async () => {
+    const company = await createCompany(testDb, { name: "Diagnostic Company", kind: "standard" });
+    const fallback = await createSource(testDb, {
+      companyId: company.id,
+      name: "fallback source",
+      url: "https://diagnostics.example.com/fallback",
+      adapterType: "static-html",
+      runtime: "vercel",
+      status: "warning",
+      classificationDiagnostics: [
+        { category: "markup_changed", message: "x".repeat(300), retryable: false },
+        { category: "markup_changed", message: "classification second", retryable: false },
+        { category: "markup_changed", message: "classification third", retryable: false },
+        { category: "markup_changed", message: "classification fourth", retryable: false },
+      ],
+    });
+    const scanWins = await createSource(testDb, {
+      companyId: company.id,
+      name: "scan wins source",
+      url: "https://diagnostics.example.com/scan-wins",
+      adapterType: "static-html",
+      runtime: "vercel",
+      status: "warning",
+      classificationDiagnostics: [
+        { category: "markup_changed", message: "classification must not win", retryable: false },
+      ],
+    });
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "diagnostic-fallback-run",
+      runtime: "vercel",
+      trigger: "manual",
+      startedAt: previousDigestAt,
+      expectedSources: 2,
+    });
+    await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: fallback.id,
+      adapterType: "static-html",
+      startedAt: previousDigestAt,
+      finishedAt: previousDigestAt,
+      durationMs: 0,
+      observedCount: 0,
+      complete: false,
+      status: "warning",
+      diagnostics: [],
+    });
+    await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: scanWins.id,
+      adapterType: "static-html",
+      startedAt: previousDigestAt,
+      finishedAt: previousDigestAt,
+      durationMs: 0,
+      observedCount: 0,
+      complete: false,
+      status: "warning",
+      diagnostics: [{ category: "network_timeout", message: "latest scan wins", retryable: true }],
+    });
+
+    const queued = await buildAndQueueDigest(testDb, { now });
+    const row = (await testDb.select().from(notificationOutbox)).find(
+      ({ id }) => id === queued.outboxId,
+    );
+    const unhealthySources = (
+      row?.payload as {
+        unhealthySources: Array<{ source: string; diagnostics: string[] }>;
+      }
+    ).unhealthySources;
+
+    expect(
+      unhealthySources.find(({ source }) => source === "fallback source")?.diagnostics,
+    ).toEqual(["x".repeat(240), "classification second", "classification third"]);
+    expect(
+      unhealthySources.find(({ source }) => source === "scan wins source")?.diagnostics,
+    ).toEqual(["latest scan wins"]);
   });
 });

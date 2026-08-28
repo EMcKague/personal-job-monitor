@@ -79,7 +79,7 @@ function ingestSummary(overrides: Partial<IngestSummary> = {}): IngestSummary {
 
 type FakeOptions = {
   sources?: LeasedScanSource[];
-  scrape?: (input: SourceConfig) => Promise<ScrapeResult>;
+  scrape?: (input: SourceConfig, context?: { signal?: AbortSignal }) => Promise<ScrapeResult>;
   ingest?: (input: Parameters<ScanPorts["ingestResult"]>[0]) => Promise<IngestSummary>;
   recordSourceScan?: ScanPorts["recordSourceScan"];
   updateSourceHealth?: ScanPorts["updateSourceHealth"];
@@ -92,6 +92,10 @@ type FakeOptions = {
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
 };
+
+async function settlePromises(turns = 25): Promise<void> {
+  for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
+}
 
 function fakePorts(options: FakeOptions = {}) {
   let currentMs = Date.parse("2026-08-26T12:10:00.000Z");
@@ -526,6 +530,159 @@ describe("runLightweightScan", () => {
             health.consecutiveBudgetFailures === 0,
         ),
     ).toBe(true);
+  });
+
+  it("aborts a hanging adapter at the work deadline and durably finalizes inside the reserved tail", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-26T12:10:00.000Z"));
+    let attempts = 0;
+    let adapterSignal: AbortSignal | undefined;
+    let releaseAdapter: ((value: ScrapeResult) => void) | undefined;
+    const blockedAdapter = new Promise<ScrapeResult>((resolve) => {
+      releaseAdapter = resolve;
+    });
+    const fake = fakePorts({
+      now: () => new Date(Date.now()),
+      scrape: async (_input, context) => {
+        attempts += 1;
+        adapterSignal = context?.signal;
+        return blockedAdapter;
+      },
+    });
+
+    try {
+      const running = runLightweightScan(scheduledInput(fake.ports));
+      await settlePromises();
+      expect(attempts).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(210_000);
+      await settlePromises();
+      const abortedBeforeAdapterRelease = adapterSignal?.aborted ?? false;
+      releaseAdapter?.(result(SOURCE_IDS[0]));
+      const summary = await running;
+
+      expect(abortedBeforeAdapterRelease).toBe(true);
+      expect(attempts).toBe(1);
+      expect(fake.calls.scans[0]?.diagnostics[0]).toMatchObject({
+        category: "time_budget_exceeded",
+        retryable: false,
+      });
+      expect(fake.calls.health[0]?.health).toEqual({
+        status: "healthy",
+        consecutiveFailures: 0,
+        consecutiveBudgetFailures: 0,
+      });
+      expect(fake.calls.releases).toEqual([SOURCE_IDS[0]]);
+      expect(fake.calls.completions).toHaveLength(1);
+      expect(fake.calls.completions[0]?.finishedAt.getTime()).toBeLessThanOrEqual(
+        Date.parse("2026-08-26T12:14:00.000Z"),
+      );
+      expect(summary).toMatchObject({ sourcesSucceeded: 0, sourcesFailed: 1 });
+    } finally {
+      releaseAdapter?.(result(SOURCE_IDS[0]));
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds a hanging failure-persistence tail at the total service deadline", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-26T12:10:00.000Z"));
+    let state: "pending" | "resolved" | "rejected" = "pending";
+    const fake = fakePorts({
+      now: () => new Date(Date.now()),
+      scrape: async (_input, context) => {
+        await new Promise<void>((resolve) =>
+          context?.signal?.addEventListener("abort", () => resolve()),
+        );
+        return result(SOURCE_IDS[0]);
+      },
+      recordSourceScan: async () => await new Promise<void>(() => undefined),
+    });
+
+    try {
+      void runLightweightScan({ ...scheduledInput(fake.ports), deadlineMs: 400 }).then(
+        () => {
+          state = "resolved";
+        },
+        () => {
+          state = "rejected";
+        },
+      );
+      await settlePromises();
+
+      await vi.advanceTimersByTimeAsync(400);
+      await settlePromises();
+
+      expect(state).toBe("rejected");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds a hanging durable completion at the total service deadline", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-26T12:10:00.000Z"));
+    let state: "pending" | "resolved" | "rejected" = "pending";
+    const fake = fakePorts({
+      now: () => new Date(Date.now()),
+      completeRun: async () => await new Promise<LightweightScanRunSummary>(() => undefined),
+    });
+
+    try {
+      void runLightweightScan({ ...scheduledInput(fake.ports), deadlineMs: 400 }).then(
+        () => {
+          state = "resolved";
+        },
+        () => {
+          state = "rejected";
+        },
+      );
+      await settlePromises();
+
+      await vi.advanceTimersByTimeAsync(400);
+      await settlePromises();
+
+      expect(state).toBe("rejected");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("propagates caller cancellation to in-flight adapter work while preserving terminal cleanup", async () => {
+    let attempts = 0;
+    let adapterSignal: AbortSignal | undefined;
+    let releaseAdapter: ((value: ScrapeResult) => void) | undefined;
+    const blockedAdapter = new Promise<ScrapeResult>((resolve) => {
+      releaseAdapter = resolve;
+    });
+    const caller = new AbortController();
+    const fake = fakePorts({
+      scrape: async (_input, context) => {
+        attempts += 1;
+        adapterSignal = context?.signal;
+        return blockedAdapter;
+      },
+    });
+
+    const running = runLightweightScan({
+      ...scheduledInput(fake.ports),
+      signal: caller.signal,
+    } as Parameters<typeof runLightweightScan>[0] & { signal: AbortSignal });
+    await settlePromises();
+    expect(attempts).toBe(1);
+
+    caller.abort(new DOMException("request cancelled", "AbortError"));
+    await settlePromises();
+    const abortedBeforeAdapterRelease = adapterSignal?.aborted ?? false;
+    releaseAdapter?.(result(SOURCE_IDS[0]));
+    const summary = await running;
+
+    expect(abortedBeforeAdapterRelease).toBe(true);
+    expect(attempts).toBe(1);
+    expect(fake.calls.scans[0]?.diagnostics[0]?.category).toBe("time_budget_exceeded");
+    expect(fake.calls.releases).toEqual([SOURCE_IDS[0]]);
+    expect(fake.calls.completions).toHaveLength(1);
+    expect(summary).toMatchObject({ sourcesSucceeded: 0, sourcesFailed: 1 });
   });
 
   it("never cost-blocks a source after repeated global deadline queue misses", async () => {
@@ -1071,7 +1228,7 @@ describe("runLightweightScan", () => {
     await runLightweightScan({ ...scheduledInput(fake.ports), deadlineMs: 400 });
 
     expect(adapterCalls).toBe(1);
-    expect(fake.calls.sleeps).toEqual([400]);
+    expect(fake.calls.sleeps).toEqual([350]);
   });
 
   it("rejects invalid payloads before ingestion and records a terminal failure", async () => {

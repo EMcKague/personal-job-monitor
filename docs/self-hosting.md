@@ -112,8 +112,12 @@ GitHub. The browser workflow is intentionally limited to the two secrets above.
 
 Import the repository into Vercel as a Next.js monorepo project with `apps/web` as the project root.
 Keep Fluid Compute enabled. `apps/web/vercel.json` configures a 300-second ceiling for the lightweight
-route around its 240-second internal deadline. The non-Fluid Hobby maximum can be 60 seconds and is
-not sufficient. See [Vercel function duration](https://vercel.com/docs/functions/configuring-functions/duration).
+route around its 240-second internal budget. That internal budget reserves 210 seconds for adapter
+work/retries and 30 seconds for durable failure persistence, source-lease release, run finalization,
+immediate-batch creation, and outbox processing. Lightweight source leases last five minutes. The
+work cutoff propagates cancellation through ATS/static network requests and response bodies, so a
+hanging source cannot consume the tail. The non-Fluid Hobby maximum can be 60 seconds and is not
+sufficient. See [Vercel function duration](https://vercel.com/docs/functions/configuring-functions/duration).
 
 The same file registers six once-daily cron paths. Vercel sends `CRON_SECRET` as an Authorization
 bearer token; the handlers reject authorization before constructing database, adapter, or sender
@@ -190,9 +194,16 @@ fit the current 100-job Hobby allowance. See
 
 For the intended private GitHub repository, the browser worker budget is
 `20 × 2 × 31 = 1,240` minutes/month, leaving 760 of the included 2,000 minutes for setup, CI, and
-manual runs. Configure the Actions spending budget to **$0** and select stop-usage behavior, then
-monitor the remaining allowance. Public standard runners are free, but public visibility is not the
-intended personal deployment. Use
+manual runs. Within each worker run, source work stops at 19 minutes and the final minute is reserved
+for completion. Each source receives 210 seconds of browser work inside a four-minute total source
+budget, leaving 30 seconds to post its result and clean up. Every assignment has a 21-minute durable
+lease (the complete worker budget plus its one-minute completion reserve); completion and stale
+finalization release owned leases. A repeated per-source `time_budget_exceeded` result advances the
+cost guard and the second consecutive occurrence makes the source `cost_blocked`, which makes it
+ineligible for automatic leasing without rewriting the independent `active` flag; the overall
+worker cutoff is neutral. Configure the Actions spending budget to **$0** and select stop-usage
+behavior, then monitor the remaining allowance. Public standard runners are free, but public
+visibility is not the intended personal deployment. Use
 [GitHub included usage](https://docs.github.com/en/billing/reference/product-usage-included),
 [Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions),
 [workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax),

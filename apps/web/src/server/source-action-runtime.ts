@@ -20,7 +20,7 @@ import { createE2eServerRuntime, type E2eServerRuntime } from "./e2e-runtime";
 import { resolveHost } from "./resolve-host";
 import type { SourceActionRuntime } from "./source-actions";
 import { createDatabaseScanPorts } from "./services/database-scan-ports";
-import { finalizeManualScanNotifications } from "./services/manual-scan-notifications";
+import { runManualScanLifecycle } from "./services/manual-scan-notifications";
 import { finalizeImmediateBatch, processNotificationOutbox } from "./services/notifications";
 import {
   applySourceOverride,
@@ -45,7 +45,9 @@ async function withDatabase<T>(operation: (db: Database) => Promise<T>): Promise
   try {
     return await operation(db);
   } finally {
-    await db.close();
+    // This client exists only for this action. A forced close cancels any operation that lost a
+    // lifecycle race instead of turning the action's hard deadline into an unbounded drain wait.
+    await db.$client.end({ timeout: 0 });
   }
 }
 
@@ -113,16 +115,6 @@ export function composeProductionSourceActionRuntime(): SourceActionRuntime {
           createAshbyAdapter(safeFetch),
           createStaticHtmlAdapter(safeFetch),
         ]);
-        const result = await scanSourceNowWithDependencies(sourceId, {
-          loadSource: (id) => findSourceWithCompanyById(db, id),
-          now,
-          runScan: async (input) => {
-            return runLightweightScan({
-              ...input,
-              ports: createDatabaseScanPorts(db, { adapters, now }),
-            });
-          },
-        });
         const sender =
           e2eRuntime?.sender ??
           createResendSender(
@@ -131,13 +123,24 @@ export function composeProductionSourceActionRuntime(): SourceActionRuntime {
                 throw new Error("Dashboard email delivery is not configured");
               })(),
           );
-        await finalizeManualScanNotifications(result, {
+        return runManualScanLifecycle({
+          runScan: (signal) =>
+            scanSourceNowWithDependencies(sourceId, {
+              loadSource: (id) => findSourceWithCompanyById(db, id),
+              now,
+              runScan: async (input) => {
+                return runLightweightScan({
+                  ...input,
+                  signal,
+                  ports: createDatabaseScanPorts(db, { adapters, now }),
+                });
+              },
+            }),
           finalizeImmediateBatch: (scanRunId) => finalizeImmediateBatch(db, scanRunId),
-          processNotificationOutbox: (finishedAt) =>
-            processNotificationOutbox(db, sender, finishedAt),
+          processNotificationOutbox: (finishedAt, options) =>
+            processNotificationOutbox(db, sender, finishedAt, undefined, options.signal),
           now,
         });
-        return result;
       });
     },
     now,

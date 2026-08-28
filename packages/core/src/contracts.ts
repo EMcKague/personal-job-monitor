@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { BROWSER_SOURCE_BUDGET_MS } from "./scan-budgets";
 
 export const CompanyKindSchema = z.enum(["standard", "goal"]);
 export type CompanyKind = z.infer<typeof CompanyKindSchema>;
@@ -98,7 +99,7 @@ export function isTrustedScrapeResult(result: {
 
 export const SourceAssignmentSchema = SourceConfigSchema.extend({
   leaseOwner: z.string().min(1),
-  budgetMs: z.number().int().positive().max(240_000),
+  budgetMs: z.number().int().positive().max(BROWSER_SOURCE_BUDGET_MS),
 });
 
 export const BrowserAssignmentsSchema = z.object({

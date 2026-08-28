@@ -438,7 +438,7 @@ export function createStaticHtmlAdapter(fetch: SafeFetch): SourceAdapter {
             adapterConfig: {},
           };
     },
-    async scrape(source) {
+    async scrape(source, context) {
       const startedAt = new Date().toISOString();
       let config: StaticHtmlConfig | undefined;
       try {
@@ -479,6 +479,7 @@ export function createStaticHtmlAdapter(fetch: SafeFetch): SourceAdapter {
         try {
           response = await fetch(currentUrl, {
             headers: { accept: "text/html,application/xhtml+xml" },
+            ...(context?.signal ? { signal: context.signal } : {}),
           });
         } catch (error) {
           if (page === 0) {

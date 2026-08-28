@@ -1,7 +1,11 @@
 import type { SourceAdapter } from "@job-monitor/adapters";
 import {
+  LIGHTWEIGHT_MAX_CONCURRENCY,
+  LIGHTWEIGHT_SCAN_BUDGET_MS,
+  LIGHTWEIGHT_SOURCE_LEASE_MS,
   ScrapeResultSchema,
   isTrustedScrapeResult,
+  lightweightScanWorkBudgetMs,
   scheduleKey,
   type Diagnostic,
   type IngestSummary,
@@ -22,10 +26,7 @@ import {
   type SourceHealthUpdate,
 } from "./source-health";
 
-const MAX_CONCURRENCY = 3;
-const MAX_DEADLINE_MS = 240_000;
 const MAX_SOURCE_LEASES = 100;
-const SOURCE_LEASE_MS = 300_000;
 
 type ScheduledScanInput = {
   trigger: "schedule";
@@ -109,6 +110,7 @@ export type ScanPorts = {
 
 export type RunLightweightScanInput = (ScheduledScanInput | ManualScanInput) & {
   requestedSourceId?: string;
+  signal?: AbortSignal;
   now: Date;
   deadlineMs: number;
   concurrency: number;
@@ -180,8 +182,8 @@ function validateLimits(input: RunLightweightScanInput): {
     throw new Error("deadlineMs must be a positive finite number");
   }
   return {
-    concurrency: Math.min(input.concurrency, MAX_CONCURRENCY),
-    deadlineMs: Math.min(input.deadlineMs, MAX_DEADLINE_MS),
+    concurrency: Math.min(input.concurrency, LIGHTWEIGHT_MAX_CONCURRENCY),
+    deadlineMs: Math.min(input.deadlineMs, LIGHTWEIGHT_SCAN_BUDGET_MS),
   };
 }
 
@@ -272,13 +274,48 @@ function jitterMs(random: number): number {
   return 250 + Math.floor(bounded * 500);
 }
 
-async function retryDelay(ports: ScanPorts, deadlineAt: number): Promise<boolean> {
+function linkAbortSignal(source: AbortSignal | undefined, target: AbortController): () => void {
+  if (!source) return () => undefined;
+  const abort = () => target.abort(new GlobalDeadlineError());
+  if (source.aborted) {
+    abort();
+    return () => undefined;
+  }
+  source.addEventListener("abort", abort, { once: true });
+  return () => source.removeEventListener("abort", abort);
+}
+
+async function runWithAbort<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
+  if (signal.aborted) throw new GlobalDeadlineError();
+  let rejectAbort: ((reason: GlobalDeadlineError) => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject;
+  });
+  const abort = () => rejectAbort?.(new GlobalDeadlineError());
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([Promise.resolve().then(operation), aborted]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+async function retryDelay(
+  ports: ScanPorts,
+  deadlineAt: number,
+  signal: AbortSignal,
+): Promise<boolean> {
   const before = ports.now().getTime();
-  if (before >= deadlineAt) return false;
+  if (signal.aborted || before >= deadlineAt) return false;
   const delay = Math.min(jitterMs(ports.random()), deadlineAt - before);
   if (delay <= 0) return false;
-  await ports.sleep(delay);
-  return ports.now().getTime() < deadlineAt;
+  try {
+    await runWithAbort(signal, () => ports.sleep(delay));
+  } catch (error) {
+    if (error instanceof GlobalDeadlineError) return false;
+    throw error;
+  }
+  return !signal.aborted && ports.now().getTime() < deadlineAt;
 }
 
 async function scrapeWithRetry(
@@ -286,15 +323,13 @@ async function scrapeWithRetry(
   source: LeasedScanSource,
   ports: ScanPorts,
   deadlineAt: number,
+  signal: AbortSignal,
 ): Promise<unknown> {
   let bestPartial: ScrapeResult | null = null;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
-    if (ports.now().getTime() >= deadlineAt) {
-      if (bestPartial) return bestPartial;
-      throw new GlobalDeadlineError();
-    }
+    if (signal.aborted || ports.now().getTime() >= deadlineAt) throw new GlobalDeadlineError();
     try {
-      const raw = await adapter.scrape(source);
+      const raw = await runWithAbort(signal, () => adapter.scrape(source, { signal }));
       const parsed = ScrapeResultSchema.safeParse(raw);
       if (!parsed.success || parsed.data.sourceId !== source.id) {
         if (bestPartial) {
@@ -315,8 +350,14 @@ async function scrapeWithRetry(
         isNonRetryableCategory(category),
       );
       if (attempt === 2 || !retryable || nonRetryable) return bestPartial;
-      if (!(await retryDelay(ports, deadlineAt))) return bestPartial;
+      if (!(await retryDelay(ports, deadlineAt, signal))) {
+        if (signal.aborted || ports.now().getTime() >= deadlineAt) {
+          throw new GlobalDeadlineError();
+        }
+        return bestPartial;
+      }
     } catch (error) {
+      if (error instanceof GlobalDeadlineError) throw error;
       if (bestPartial) return asIncomplete(bestPartial, errorDiagnostics(error));
       if (
         !(error instanceof RetryableScanError) ||
@@ -325,7 +366,12 @@ async function scrapeWithRetry(
       ) {
         throw error;
       }
-      if (!(await retryDelay(ports, deadlineAt))) throw error;
+      if (!(await retryDelay(ports, deadlineAt, signal))) {
+        if (signal.aborted || ports.now().getTime() >= deadlineAt) {
+          throw new GlobalDeadlineError();
+        }
+        throw error;
+      }
     }
   }
   throw new Error("unreachable retry state");
@@ -389,12 +435,21 @@ async function collectSourceOutcome(
   ports: ScanPorts,
   startedAt: Date,
   deadlineAt: number,
+  workSignal: AbortSignal,
+  totalSignal: AbortSignal,
 ): Promise<SourceOutcome> {
-  if (ports.now().getTime() >= deadlineAt) return terminalFailure(new GlobalDeadlineError());
+  if (workSignal.aborted || ports.now().getTime() >= deadlineAt) {
+    return terminalFailure(new GlobalDeadlineError());
+  }
 
   try {
     const fence = { scanRunId, sourceId: source.id };
-    await ports.markSourceAttempted({ fence, attemptedAt: ports.now() });
+    await runWithAbort(workSignal, () =>
+      ports.markSourceAttempted({ fence, attemptedAt: ports.now() }),
+    );
+    if (workSignal.aborted || ports.now().getTime() >= deadlineAt) {
+      return terminalFailure(new GlobalDeadlineError());
+    }
     const adapter = ports.adapters.get(source.adapterType);
     if (!adapter) {
       return {
@@ -410,7 +465,7 @@ async function collectSourceOutcome(
       };
     }
 
-    const rawResult = await scrapeWithRetry(adapter, source, ports, deadlineAt);
+    const rawResult = await scrapeWithRetry(adapter, source, ports, deadlineAt, workSignal);
     const parsed = ScrapeResultSchema.safeParse(rawResult);
     if (!parsed.success || parsed.data.sourceId !== source.id) {
       return {
@@ -443,17 +498,19 @@ async function collectSourceOutcome(
     const finishedAt = ports.now();
     try {
       const health = sourceHealth(source, healthOutcome);
-      const persisted = await ports.ingestResult({
-        fence,
-        source,
-        result: ingestibleResult,
-        observedAt: finishedAt,
-        sourceScan: sourceScanRecord(source, scanRunId, startedAt, finishedAt, prepared, health),
-        health,
-        ...(prepared.success
-          ? { lastSucceededAt: finishedAt, lastJobCount: ingestibleResult.jobs.length }
-          : {}),
-      });
+      const persisted = await runWithAbort(totalSignal, () =>
+        ports.ingestResult({
+          fence,
+          source,
+          result: ingestibleResult,
+          observedAt: finishedAt,
+          sourceScan: sourceScanRecord(source, scanRunId, startedAt, finishedAt, prepared, health),
+          health,
+          ...(prepared.success
+            ? { lastSucceededAt: finishedAt, lastJobCount: ingestibleResult.jobs.length }
+            : {}),
+        }),
+      );
       return {
         ...prepared,
         ingestSummary: persisted.summary,
@@ -478,12 +535,22 @@ async function scanOneSource(
   scanRunId: string,
   ports: ScanPorts,
   deadlineAt: number,
+  workSignal: AbortSignal,
+  totalSignal: AbortSignal,
   fallbackTime: Date,
 ): Promise<SourceOutcome> {
   const startedAt = safeNow(ports, fallbackTime);
   let outcome: SourceOutcome;
   try {
-    outcome = await collectSourceOutcome(source, scanRunId, ports, startedAt, deadlineAt);
+    outcome = await collectSourceOutcome(
+      source,
+      scanRunId,
+      ports,
+      startedAt,
+      deadlineAt,
+      workSignal,
+      totalSignal,
+    );
   } catch (error) {
     outcome = terminalFailure(error);
   }
@@ -494,30 +561,36 @@ async function scanOneSource(
     const health = sourceHealth(source, outcome.healthOutcome);
     if (!outcome.sourceScanPersisted) {
       try {
-        await ports.recordSourceScan({
-          fence,
-          sourceScan: sourceScanRecord(source, scanRunId, startedAt, finishedAt, outcome, health),
-        });
+        await runWithAbort(totalSignal, () =>
+          ports.recordSourceScan({
+            fence,
+            sourceScan: sourceScanRecord(source, scanRunId, startedAt, finishedAt, outcome, health),
+          }),
+        );
       } catch {
         persistenceFailed = true;
       }
     }
     if (!outcome.sourceHealthPersisted) {
       try {
-        await ports.updateSourceHealth({
-          fence,
-          health: persistenceFailed ? sourceHealth(source, "failure") : health,
-          ...(outcome.success && !persistenceFailed
-            ? { lastSucceededAt: finishedAt, lastJobCount: outcome.result?.jobs.length ?? 0 }
-            : {}),
-        });
+        await runWithAbort(totalSignal, () =>
+          ports.updateSourceHealth({
+            fence,
+            health: persistenceFailed ? sourceHealth(source, "failure") : health,
+            ...(outcome.success && !persistenceFailed
+              ? { lastSucceededAt: finishedAt, lastJobCount: outcome.result?.jobs.length ?? 0 }
+              : {}),
+          }),
+        );
       } catch {
         persistenceFailed = true;
       }
     }
   } finally {
     try {
-      await ports.releaseSourceLease({ sourceId: source.id, scanRunId });
+      await runWithAbort(totalSignal, () =>
+        ports.releaseSourceLease({ sourceId: source.id, scanRunId }),
+      );
     } catch {
       // Lease release is cleanup only. Durable source outcomes remain authoritative.
     }
@@ -550,12 +623,15 @@ async function bestEffortFinalizeRun(
   ports: ScanPorts,
   scanRunId: string,
   fallbackTime: Date,
+  totalSignal: AbortSignal,
 ): Promise<LightweightScanRunSummary | null> {
   try {
-    return await ports.completeRun({
-      scanRunId,
-      finishedAt: safeNow(ports, fallbackTime),
-    });
+    return await runWithAbort(totalSignal, () =>
+      ports.completeRun({
+        scanRunId,
+        finishedAt: safeNow(ports, fallbackTime),
+      }),
+    );
   } catch {
     // The original failure remains authoritative; a later maintenance pass can recover this run.
     return null;
@@ -567,55 +643,101 @@ export async function runLightweightScan(input: RunLightweightScanInput): Promis
   const scheduledKey =
     input.trigger === "schedule" ? scheduleKey(input.slot, input.now) : undefined;
   const idempotencyKey = scheduledKey ?? `manual:${input.ports.randomId()}`;
-  const created = await input.ports.createRun({
-    idempotencyKey,
-    runtime: "vercel",
-    trigger: input.trigger,
-    slot: input.slot,
-    localDate: scheduledKey ? localDateFromKey(scheduledKey) : null,
-    startedAt: input.now,
-  });
-  if (!created.created) {
-    if (
-      created.status !== "running" ||
-      safeNow(input.ports, input.now).getTime() >= created.startedAt.getTime() + limits.deadlineMs
-    ) {
-      const terminalSummary = await input.ports.completeRun({
-        scanRunId: created.scanRunId,
-        finishedAt: safeNow(input.ports, input.now),
-      });
-      return { scanRunId: created.scanRunId, skipped: true, ...terminalSummary };
-    }
-    return emptySummary(created.scanRunId, true);
+  const totalDeadlineAt = input.now.getTime() + limits.deadlineMs;
+  const totalController = new AbortController();
+  const workController = new AbortController();
+  const unlinkCallerAbort = linkAbortSignal(input.signal, workController);
+  const abortWorkFromTotal = (): void => workController.abort(new GlobalDeadlineError());
+  totalController.signal.addEventListener("abort", abortWorkFromTotal, { once: true });
+  const remainingTotalMs = Math.max(0, totalDeadlineAt - safeNow(input.ports, input.now).getTime());
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+  if (remainingTotalMs === 0) totalController.abort(new GlobalDeadlineError());
+  else {
+    totalTimer = setTimeout(
+      () => totalController.abort(new GlobalDeadlineError()),
+      remainingTotalMs,
+    );
   }
-
+  const workDeadlineAt = input.now.getTime() + lightweightScanWorkBudgetMs(limits.deadlineMs);
+  const remainingWorkMs = Math.max(0, workDeadlineAt - safeNow(input.ports, input.now).getTime());
+  let workTimer: ReturnType<typeof setTimeout> | undefined;
+  if (remainingWorkMs === 0) workController.abort(new GlobalDeadlineError());
+  else {
+    workTimer = setTimeout(() => workController.abort(new GlobalDeadlineError()), remainingWorkMs);
+  }
+  let createdRunId: string | undefined;
   try {
-    const leased = await input.ports.leaseSources({
-      runtime: "vercel",
-      scanRunId: created.scanRunId,
-      ...(input.requestedSourceId ? { requestedSourceId: input.requestedSourceId } : {}),
-      limit: MAX_SOURCE_LEASES,
-      now: input.now,
-      leaseMs: SOURCE_LEASE_MS,
-    });
-    const deadlineAt = input.now.getTime() + limits.deadlineMs;
+    const created = await runWithAbort(totalController.signal, () =>
+      input.ports.createRun({
+        idempotencyKey,
+        runtime: "vercel",
+        trigger: input.trigger,
+        slot: input.slot,
+        localDate: scheduledKey ? localDateFromKey(scheduledKey) : null,
+        startedAt: input.now,
+      }),
+    );
+    if (!created.created) {
+      if (
+        created.status !== "running" ||
+        safeNow(input.ports, input.now).getTime() >= created.startedAt.getTime() + limits.deadlineMs
+      ) {
+        const terminalSummary = await runWithAbort(totalController.signal, () =>
+          input.ports.completeRun({
+            scanRunId: created.scanRunId,
+            finishedAt: safeNow(input.ports, input.now),
+          }),
+        );
+        return { scanRunId: created.scanRunId, skipped: true, ...terminalSummary };
+      }
+      return emptySummary(created.scanRunId, true);
+    }
+    createdRunId = created.scanRunId;
+
+    const leased = await runWithAbort(totalController.signal, () =>
+      input.ports.leaseSources({
+        runtime: "vercel",
+        scanRunId: created.scanRunId,
+        ...(input.requestedSourceId ? { requestedSourceId: input.requestedSourceId } : {}),
+        limit: MAX_SOURCE_LEASES,
+        now: input.now,
+        leaseMs: LIGHTWEIGHT_SOURCE_LEASE_MS,
+      }),
+    );
     const limit = pLimit(limits.concurrency);
     const settled = await Promise.allSettled(
       leased.map((leasedSource) =>
         limit(() =>
-          scanOneSource(leasedSource, created.scanRunId, input.ports, deadlineAt, input.now),
+          scanOneSource(
+            leasedSource,
+            created.scanRunId,
+            input.ports,
+            workDeadlineAt,
+            workController.signal,
+            totalController.signal,
+            input.now,
+          ),
         ),
       ),
     );
     const rejected = settled.find((entry) => entry.status === "rejected");
     if (rejected?.status === "rejected") throw rejected.reason;
-    const summary = await input.ports.completeRun({
-      scanRunId: created.scanRunId,
-      finishedAt: input.ports.now(),
-    });
+    const summary = await runWithAbort(totalController.signal, () =>
+      input.ports.completeRun({
+        scanRunId: created.scanRunId,
+        finishedAt: input.ports.now(),
+      }),
+    );
     return { scanRunId: created.scanRunId, skipped: false, ...summary };
   } catch (error) {
-    await bestEffortFinalizeRun(input.ports, created.scanRunId, input.now);
+    if (createdRunId !== undefined) {
+      await bestEffortFinalizeRun(input.ports, createdRunId, input.now, totalController.signal);
+    }
     throw error;
+  } finally {
+    if (workTimer !== undefined) clearTimeout(workTimer);
+    if (totalTimer !== undefined) clearTimeout(totalTimer);
+    unlinkCallerAbort();
+    totalController.signal.removeEventListener("abort", abortWorkFromTotal);
   }
 }

@@ -30,7 +30,7 @@ export function parseEmailMessage(value: unknown): EmailMessage {
 }
 
 export interface EmailSender {
-  send(message: EmailMessage): Promise<{ messageId: string }>;
+  send(message: EmailMessage, context?: { signal?: AbortSignal }): Promise<{ messageId: string }>;
 }
 
 export type EmailJob = {

@@ -410,6 +410,43 @@ describe("safe fetch engine", () => {
     expect(harness.dispatchers[0]?.closed).toBe(true);
   });
 
+  it("cancels a hanging response body and closes its dispatcher on caller abort", async () => {
+    let bodyCanceled = false;
+    let bodyStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      bodyStarted = resolve;
+    });
+    const harness = createHarness({
+      request: async () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                controller.enqueue(new Uint8Array([1, 2, 3]));
+                bodyStarted?.();
+              },
+              cancel() {
+                bodyCanceled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+    });
+    const controller = new AbortController();
+    const outcome = createSafeFetchForTesting(harness.deps)("https://jobs.example.com", {
+      signal: controller.signal,
+    }).catch((error: unknown) => error);
+
+    await started;
+    controller.abort(new DOMException("scan deadline reached", "AbortError"));
+    await outcome;
+    await Promise.resolve();
+
+    expect(bodyCanceled).toBe(true);
+    expect(harness.dispatchers[0]?.closed).toBe(true);
+  });
+
   it("starts the 20-second timeout before DNS resolution and never connects after it expires", async () => {
     let scheduledDelay = 0;
     let resolveDns: ((addresses: string[]) => void) | undefined;

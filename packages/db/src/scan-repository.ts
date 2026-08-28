@@ -1,4 +1,5 @@
 import { and, eq, gt, lte, sql } from "drizzle-orm";
+import { BROWSER_RUN_BUDGET_MS } from "@job-monitor/core";
 import type { Database } from "./client";
 import { BrowserIngestionConflictError } from "./ingest-result";
 import type { JobTransaction } from "./job-repository";
@@ -16,8 +17,6 @@ import {
   type SourceScan,
   type SourceStatus,
 } from "./schema";
-
-const BROWSER_WORKFLOW_DEADLINE_MS = 20 * 60_000;
 
 export type CreateScanRunInput = {
   idempotencyKey: string;
@@ -139,7 +138,10 @@ export async function completeBrowserScanRun(
     if (run.runtime !== "github_actions") {
       throw new BrowserIngestionConflictError("scan_not_browser");
     }
-    if (run.status !== "running") return { finalized: false, run };
+    if (run.status !== "running") {
+      await releaseBrowserRunLeases(tx, run.id, input.finishedAt);
+      return { finalized: false, run };
+    }
 
     const outcomes = await tx
       .select({ complete: sourceScans.complete })
@@ -156,13 +158,26 @@ export async function completeBrowserScanRun(
         : sourcesSucceeded === 0
           ? "failed"
           : "partial";
-    return completeScanRunInTransaction(tx, {
+    const completed = await completeScanRunInTransaction(tx, {
       id: run.id,
       status,
       finishedAt: input.finishedAt,
       summary: { sourcesSucceeded, sourcesFailed },
     });
+    await releaseBrowserRunLeases(tx, run.id, input.finishedAt);
+    return completed;
   });
+}
+
+async function releaseBrowserRunLeases(
+  tx: JobTransaction,
+  scanRunId: string,
+  releasedAt: Date,
+): Promise<void> {
+  await tx
+    .update(sources)
+    .set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: releasedAt })
+    .where(eq(sources.leaseOwner, scanRunId));
 }
 
 export async function finalizeLightweightScanRun(
@@ -296,7 +311,7 @@ async function countDurableSourceOutcomes(
 }
 
 export async function listStaleBrowserRunIds(db: Database, now: Date): Promise<string[]> {
-  const cutoff = new Date(now.getTime() - BROWSER_WORKFLOW_DEADLINE_MS);
+  const cutoff = new Date(now.getTime() - BROWSER_RUN_BUDGET_MS);
   const rows = await db
     .select({ id: scanRuns.id })
     .from(scanRuns)
@@ -332,7 +347,7 @@ export async function finalizeStaleBrowserRunInTransaction(
     !run ||
     run.runtime !== "github_actions" ||
     run.status !== "running" ||
-    run.startedAt.getTime() + BROWSER_WORKFLOW_DEADLINE_MS > input.now.getTime()
+    run.startedAt.getTime() + BROWSER_RUN_BUDGET_MS > input.now.getTime()
   ) {
     return { finalized: false, outboxId: null, jobIds: [] };
   }
@@ -376,6 +391,8 @@ export async function finalizeStaleBrowserRunInTransaction(
     .where(and(eq(scanRuns.id, run.id), eq(scanRuns.status, "running")))
     .returning({ id: scanRuns.id });
   if (!completed) return { finalized: false, outboxId: null, jobIds: [] };
+
+  await releaseBrowserRunLeases(tx, run.id, input.now);
 
   if (jobIds.length === 0) return { finalized: true, outboxId: null, jobIds };
   const details = immediateOutboxDetails(run.id, jobIds);

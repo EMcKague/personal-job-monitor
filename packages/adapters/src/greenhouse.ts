@@ -97,10 +97,11 @@ export function createGreenhouseAdapter(fetch: SafeFetch): SourceAdapter {
             adapterConfig: { boardToken: token },
           };
     },
-    async scrape(source) {
+    async scrape(source, context) {
       return scrapeJsonEndpoint({
         fetch,
         source,
+        ...(context?.signal ? { signal: context.signal } : {}),
         adapterVersion: ADAPTER_VERSION,
         endpoint: () =>
           `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(sourceBoardToken(source))}/jobs?content=true`,

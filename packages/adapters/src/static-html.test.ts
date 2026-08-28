@@ -296,6 +296,52 @@ describe("static HTML adapter pagination", () => {
     expect(ScrapeResultSchema.safeParse(result).success).toBe(true);
   });
 
+  it("uses the caller signal for every pagination request and stops a hanging later page", async () => {
+    const first = `<article class="opening"><h2 class="title">Engineer</h2><a class="apply" href="/jobs/1"></a></article><a class="next" href="/page-2"></a>`;
+    const signals: Array<AbortSignal | null | undefined> = [];
+    let releaseSecondPage: (() => void) | undefined;
+    let markSecondPageStarted: (() => void) | undefined;
+    const secondPageStarted = new Promise<void>((resolve) => {
+      markSecondPageStarted = resolve;
+    });
+    const fetch: SafeFetch = async (url, init) => {
+      signals.push(init?.signal);
+      if (url === source.url) return response(first, source.url);
+      markSecondPageStarted?.();
+      return await new Promise<Response>((resolve, reject) => {
+        const abort = () =>
+          reject(init?.signal?.reason ?? new DOMException("aborted", "AbortError"));
+        init?.signal?.addEventListener("abort", abort, { once: true });
+        releaseSecondPage = () => {
+          init?.signal?.removeEventListener("abort", abort);
+          resolve(response("", "https://careers.example.com/page-2"));
+        };
+      });
+    };
+    const controller = new AbortController();
+    const adapter = createStaticHtmlAdapter(fetch);
+    const scrape = adapter.scrape as unknown as (
+      input: SourceConfig,
+      context: { signal: AbortSignal },
+    ) => ReturnType<typeof adapter.scrape>;
+
+    const running = scrape({ ...source, adapterConfig: selectors }, { signal: controller.signal });
+    await secondPageStarted;
+    controller.abort(new DOMException("scan deadline reached", "AbortError"));
+    await Promise.resolve();
+    const propagatedBeforeRelease = signals.every((signal) => signal === controller.signal);
+    releaseSecondPage?.();
+    const result = await running;
+
+    expect(signals).toHaveLength(2);
+    expect(propagatedBeforeRelease).toBe(true);
+    expect(result).toMatchObject({
+      complete: false,
+      jobs: [{ title: "Engineer" }],
+      diagnostics: [{ category: "pagination_incomplete" }],
+    });
+  });
+
   it("marks a pagination loop incomplete and does not leak page content", async () => {
     const secret = "PRIVATE-TOKEN-IN-PAGE";
     const looping = `<article class="opening"><h2 class="title">Engineer</h2><a class="apply" href="/jobs/1"></a></article><a class="next" href="/jobs"></a>${secret}`;

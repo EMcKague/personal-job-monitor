@@ -34,7 +34,11 @@ function fromResendError(error: ErrorResponse): EmailDeliveryError {
 export function createResendSender(apiKey: string): EmailSender {
   const resend = new Resend(apiKey);
   return {
-    async send(message) {
+    async send(message, context) {
+      const requestOptions = {
+        idempotencyKey: message.idempotencyKey,
+        ...(context?.signal ? { signal: context.signal } : {}),
+      };
       const response = await resend.emails.send(
         {
           from: message.from,
@@ -43,7 +47,7 @@ export function createResendSender(apiKey: string): EmailSender {
           html: message.html,
           text: message.text,
         },
-        { idempotencyKey: message.idempotencyKey },
+        requestOptions,
       );
       if (response.error) throw fromResendError(response.error);
       if (!response.data?.id) {

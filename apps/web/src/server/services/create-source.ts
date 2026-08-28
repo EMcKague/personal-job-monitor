@@ -7,6 +7,7 @@ import {
   createSource as createSourceRecord,
   findSourceWithCompanyById,
   findSourceWithCompanyByUrl,
+  lockSourceUrlIdentity,
   type Database,
   type SourceWithCompany,
 } from "@job-monitor/db";
@@ -64,6 +65,7 @@ export async function createSourceFromUrlWithDependencies(
 
   return dependencies.db.transaction(async (transaction) => {
     const db = transaction as unknown as Database;
+    await lockSourceUrlIdentity(db, url);
     const existing = await findSourceWithCompanyByUrl(db, url);
     if (existing) return existing;
 

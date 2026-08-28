@@ -39,6 +39,19 @@ describe("createResendSender", () => {
     );
   });
 
+  it("propagates the caller deadline signal through the SDK request boundary", async () => {
+    send.mockResolvedValue({ data: { id: "email_123" }, error: null, headers: {} });
+    const sender = createResendSender("re_test");
+    const controller = new AbortController();
+
+    await sender.send(message, { signal: controller.signal });
+
+    expect(send.mock.calls[0]?.[1]).toEqual({
+      idempotencyKey: message.idempotencyKey,
+      signal: controller.signal,
+    });
+  });
+
   it("keeps concurrent idempotency conflicts retryable with an identical retry", async () => {
     send
       .mockResolvedValueOnce({

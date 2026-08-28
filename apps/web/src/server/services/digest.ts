@@ -59,7 +59,7 @@ async function sourceHealthPayload(
   dashboardBaseUrl: string,
 ): Promise<Pick<DailyDigestEmailProps, "sourceHealth" | "unhealthySources">> {
   const sourceRows = await db.query.sources.findMany({
-    where: (table, { and, eq, isNull }) => and(eq(table.active, true), isNull(table.archivedAt)),
+    where: (table, { isNull }) => isNull(table.archivedAt),
     orderBy: (table, { asc }) => [asc(table.id)],
   });
   const companyIds = [...new Set(sourceRows.map(({ companyId }) => companyId))];
@@ -94,12 +94,15 @@ async function sourceHealthPayload(
   for (const source of sourceRows) {
     sourceHealth[source.status] += 1;
     if (source.status === "healthy") continue;
+    const scanDiagnostics = latestDiagnostics.get(source.id);
     unhealthySources.push({
       company: companyById.get(source.companyId) ?? "Unknown company",
       source: source.name,
       status: source.status,
       diagnostics: diagnosticMessages(
-        latestDiagnostics.get(source.id) ?? source.classificationDiagnostics,
+        scanDiagnostics && scanDiagnostics.length > 0
+          ? scanDiagnostics
+          : source.classificationDiagnostics,
       ),
       dashboardUrl: `${dashboardBaseUrl}/sources/${source.id}`,
     });

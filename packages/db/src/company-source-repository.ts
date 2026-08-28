@@ -1,4 +1,5 @@
 import { and, eq, gt, inArray, isNull, lte, notExists, or, sql, type SQL } from "drizzle-orm";
+import { BROWSER_ASSIGNMENT_LEASE_MS, BROWSER_WORK_BUDGET_MS } from "@job-monitor/core";
 import type { Database } from "./client";
 import { BrowserIngestionConflictError } from "./ingest-result";
 import {
@@ -137,6 +138,13 @@ export async function findSourceWithCompanyByUrl(
     )
     .limit(1);
   return row ? { ...row.source, company: row.company } : null;
+}
+
+/** Serializes one canonical URL identity for the lifetime of the caller's transaction. */
+export async function lockSourceUrlIdentity(db: Database, url: string): Promise<void> {
+  await db.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(normalize_source_url(${url}), 0))`,
+  );
 }
 
 function normalizedCompanyName(name: string): string {
@@ -333,7 +341,7 @@ export async function replayBrowserSourceAssignments(
   if (input.limit <= 0 || input.leaseMs <= 0) return [];
   return db.transaction(async (tx) => {
     const [run] = await tx
-      .select({ runtime: scanRuns.runtime, status: scanRuns.status })
+      .select({ runtime: scanRuns.runtime, status: scanRuns.status, startedAt: scanRuns.startedAt })
       .from(scanRuns)
       .where(eq(scanRuns.id, input.scanRunId))
       .limit(1)
@@ -343,6 +351,12 @@ export async function replayBrowserSourceAssignments(
       throw new BrowserIngestionConflictError("scan_not_browser");
     }
     if (run.status !== "running") return [];
+    const replayDeadline = run.startedAt.getTime() + BROWSER_WORK_BUDGET_MS;
+    if (input.now.getTime() >= replayDeadline) return [];
+    const leaseDeadline = new Date(run.startedAt.getTime() + BROWSER_ASSIGNMENT_LEASE_MS);
+    const renewedUntil = new Date(
+      Math.min(input.now.getTime() + input.leaseMs, leaseDeadline.getTime()),
+    );
 
     const conditions = [
       eq(sources.leaseOwner, input.scanRunId),
@@ -375,7 +389,7 @@ export async function replayBrowserSourceAssignments(
     await tx
       .update(sources)
       .set({
-        leaseExpiresAt: new Date(input.now.getTime() + input.leaseMs),
+        leaseExpiresAt: renewedUntil,
         updatedAt: input.now,
       })
       .where(and(inArray(sources.id, ids), eq(sources.leaseOwner, input.scanRunId)));
