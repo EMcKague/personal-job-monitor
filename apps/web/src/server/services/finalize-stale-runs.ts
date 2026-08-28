@@ -5,7 +5,7 @@ export type StaleRunPorts = {
    * Atomically rechecks staleness, transitions running -> partial, and stages the
    * deterministic immediate outbox. Only the transaction winner returns finalized.
    */
-  finalizeStaleBrowserRun(input: {
+  finalizeStaleRun(input: {
     scanRunId: string;
     now: Date;
   }): Promise<{ finalized: boolean; outboxId: string | null }>;
@@ -20,7 +20,7 @@ export async function finalizeStaleRuns(input: {
   const queuedOutboxIds: string[] = [];
 
   for (const scanRunId of candidateIds) {
-    const result = await input.ports.finalizeStaleBrowserRun({ scanRunId, now: input.now });
+    const result = await input.ports.finalizeStaleRun({ scanRunId, now: input.now });
     if (!result.finalized) continue;
 
     finalizedRunIds.push(scanRunId);

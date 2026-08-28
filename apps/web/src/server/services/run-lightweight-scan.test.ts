@@ -268,19 +268,13 @@ describe("runLightweightScan", () => {
     ]);
   });
 
-  it("durably finalizes a stale duplicate scheduled run instead of leaving it running", async () => {
+  it("defers a stale running duplicate to lease-aware reconciliation", async () => {
     const fake = fakePorts({
       createRun: async () => ({
         created: false,
         scanRunId: "20000000-0000-4000-8000-000000000001",
         status: "running",
         startedAt: new Date("2026-08-26T12:00:00.000Z"),
-      }),
-      completeRun: async () => ({
-        sourcesSucceeded: 1,
-        sourcesFailed: 2,
-        newApplyNowJobIds: [JOB_IDS[0]],
-        newGoalJobIds: [JOB_IDS[1]],
       }),
     });
 
@@ -289,18 +283,12 @@ describe("runLightweightScan", () => {
     expect(summary).toEqual({
       scanRunId: "20000000-0000-4000-8000-000000000001",
       skipped: true,
-      sourcesSucceeded: 1,
-      sourcesFailed: 2,
-      newApplyNowJobIds: [JOB_IDS[0]],
-      newGoalJobIds: [JOB_IDS[1]],
+      sourcesSucceeded: 0,
+      sourcesFailed: 0,
+      newApplyNowJobIds: [],
+      newGoalJobIds: [],
     });
-    expect(fake.calls.completions[0]).toMatchObject({
-      scanRunId: "20000000-0000-4000-8000-000000000001",
-    });
-    expect(fake.calls.completions[0]).not.toHaveProperty("status");
-    expect(fake.calls.completions[0]).not.toHaveProperty("summary");
-    expect(fake.calls.completions[0]).not.toHaveProperty("expectedSources");
-    expect(fake.calls.completions[0]).not.toHaveProperty("completedSources");
+    expect(fake.calls.completions).toHaveLength(0);
   });
 
   it("replays the authoritative durable summary for a terminal duplicate run", async () => {
@@ -350,8 +338,7 @@ describe("runLightweightScan", () => {
     expect(fake.calls.leases).toHaveLength(0);
   });
 
-  it("propagates durable finalization failure for a stale running duplicate", async () => {
-    const finalizationError = new Error("stale replay persistence failed");
+  it("does not attempt ordinary finalization for a stale running duplicate", async () => {
     const fake = fakePorts({
       createRun: async () => ({
         created: false,
@@ -359,13 +346,12 @@ describe("runLightweightScan", () => {
         status: "running",
         startedAt: new Date("2026-08-26T12:00:00.000Z"),
       }),
-      completeRun: async () => {
-        throw finalizationError;
-      },
     });
 
-    await expect(runLightweightScan(scheduledInput(fake.ports))).rejects.toBe(finalizationError);
-    expect(fake.calls.completions).toHaveLength(1);
+    await expect(runLightweightScan(scheduledInput(fake.ports))).resolves.toMatchObject({
+      skipped: true,
+    });
+    expect(fake.calls.completions).toHaveLength(0);
     expect(fake.calls.leases).toHaveLength(0);
   });
 

@@ -678,10 +678,7 @@ export async function runLightweightScan(input: RunLightweightScanInput): Promis
       }),
     );
     if (!created.created) {
-      if (
-        created.status !== "running" ||
-        safeNow(input.ports, input.now).getTime() >= created.startedAt.getTime() + limits.deadlineMs
-      ) {
+      if (created.status !== "running") {
         const terminalSummary = await runWithAbort(totalController.signal, () =>
           input.ports.completeRun({
             scanRunId: created.scanRunId,

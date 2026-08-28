@@ -132,7 +132,11 @@ export function composeProductionSourceActionRuntime(): SourceActionRuntime {
                 return runLightweightScan({
                   ...input,
                   signal,
-                  ports: createDatabaseScanPorts(db, { adapters, now }),
+                  ports: createDatabaseScanPorts(db, {
+                    adapters,
+                    now,
+                    lifecycleSignal: signal,
+                  }),
                 });
               },
             }),

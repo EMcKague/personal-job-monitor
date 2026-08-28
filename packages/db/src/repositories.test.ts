@@ -26,6 +26,9 @@ import {
   finalizeLightweightScanRun,
   finalizeStaleBrowserRun,
   finalizeStaleBrowserRunInTransaction,
+  finalizeStaleScanRun,
+  listStaleBrowserRunIds,
+  listStaleScanRunIds,
   recordSourceScan,
 } from "./scan-repository";
 import {
@@ -551,7 +554,7 @@ describe("source leases", () => {
 });
 
 describe("scan repository", () => {
-  it("durably derives a sorted mixed lightweight terminal result and returns it idempotently", async () => {
+  it("atomically stages a sorted lightweight immediate outbox and returns it idempotently", async () => {
     const first = await createActiveSource("Lightweight durable first");
     const second = await createActiveSource("Lightweight durable second");
     const { run } = await createScanRun(testDb, {
@@ -637,7 +640,14 @@ describe("scan repository", () => {
       run: firstResult.run,
       summary: firstResult.summary,
     });
-    expect(await testDb.$count(notificationOutbox)).toBe(0);
+    expect(await testDb.select().from(notificationOutbox)).toEqual([
+      expect.objectContaining({
+        type: "immediate",
+        payload: { scanRunId: run.id, jobIds: applyNowIds },
+        status: "pending",
+        nextAttemptAt: new Date(noon.getTime() + 2_000),
+      }),
+    ]);
   });
 
   it.each([
@@ -907,6 +917,208 @@ describe("scan repository", () => {
     } finally {
       await peer.close();
     }
+  });
+
+  it("discovers and atomically recovers a cancelled lightweight run exactly once", async () => {
+    const { company, source } = await createActiveSource("Stale Lightweight", "vercel");
+    const startedAt = new Date(noon.getTime() - 6 * 60_000);
+    const { run } = await createScanRun(testDb, {
+      idempotencyKey: "lightweight:stale-with-job",
+      runtime: "vercel",
+      trigger: "manual",
+      slot: "manual",
+      startedAt,
+      expectedSources: 1,
+    });
+    await leaseSources(testDb, {
+      runtime: "vercel",
+      scanRunId: run.id,
+      requestedSourceId: source.id,
+      limit: 1,
+      now: startedAt,
+      leaseMs: 5 * 60_000,
+    });
+    const sourceScan = await recordSourceScan(testDb, {
+      scanRunId: run.id,
+      sourceId: source.id,
+      adapterType: source.adapterType,
+      startedAt,
+      finishedAt: new Date(startedAt.getTime() + 1_000),
+      durationMs: 1_000,
+      observedCount: 1,
+      complete: true,
+      status: "healthy",
+      diagnostics: [],
+    });
+    const [job] = await testDb
+      .insert(jobs)
+      .values({
+        sourceId: source.id,
+        companyId: company.id,
+        sourceJobId: "stale-lightweight-job",
+        canonicalUrl: "https://example.com/jobs/stale-lightweight-job",
+        title: "Software Engineer",
+        titleFamily: "software_engineer",
+        matchCategory: "apply_now",
+        remoteStatus: "unknown",
+        contentHash: "stale-lightweight-job",
+      })
+      .returning({ id: jobs.id });
+    if (!job) throw new Error("stale lightweight job missing");
+    await testDb.insert(jobEvents).values({
+      scanRunId: run.id,
+      sourceScanId: sourceScan.id,
+      jobId: job.id,
+      eventType: "discovered",
+      matchCategory: "apply_now",
+      createdAt: noon,
+    });
+
+    expect(await listStaleScanRunIds(testDb, noon)).toEqual([run.id]);
+    const peer = createPeerDatabase();
+    try {
+      const results = await Promise.all([
+        finalizeStaleScanRun(testDb, { scanRunId: run.id, now: noon }),
+        finalizeStaleScanRun(peer, { scanRunId: run.id, now: noon }),
+      ]);
+
+      expect(results.filter(({ finalized }) => finalized)).toHaveLength(1);
+      expect(results.filter(({ finalized }) => !finalized)).toHaveLength(1);
+      expect(await testDb.select().from(notificationOutbox)).toEqual([
+        expect.objectContaining({
+          type: "immediate",
+          payload: { scanRunId: run.id, jobIds: [job.id] },
+          status: "pending",
+        }),
+      ]);
+      const [storedRun] = await testDb.select().from(scanRuns).where(eq(scanRuns.id, run.id));
+      expect(storedRun).toMatchObject({
+        status: "partial",
+        finishedAt: noon,
+        expectedSources: 1,
+        completedSources: 1,
+        summary: {
+          sourcesSucceeded: 1,
+          sourcesFailed: 0,
+          newApplyNowJobIds: [job.id],
+          newGoalJobIds: [],
+          staleFinalized: true,
+        },
+      });
+      expect(await testDb.select().from(sources).where(eq(sources.id, source.id))).toEqual([
+        expect.objectContaining({ leaseOwner: null, leaseExpiresAt: null }),
+      ]);
+
+      const next = await createScanRun(testDb, {
+        idempotencyKey: "lightweight:reclaim-after-stale",
+        runtime: "vercel",
+        trigger: "manual",
+        slot: "manual",
+        startedAt: noon,
+        expectedSources: 0,
+      });
+      const reclaimed = await leaseSources(testDb, {
+        runtime: "vercel",
+        scanRunId: next.run.id,
+        requestedSourceId: source.id,
+        limit: 1,
+        now: noon,
+        leaseMs: 5 * 60_000,
+      });
+      expect(reclaimed.map(({ id }) => id)).toEqual([source.id]);
+    } finally {
+      await peer.close();
+    }
+  });
+
+  it("uses runtime-specific stale cutoffs without finalizing a live lightweight lease", async () => {
+    const lightweightFresh = await createScanRun(testDb, {
+      idempotencyKey: "lightweight:not-yet-stale",
+      runtime: "vercel",
+      trigger: "schedule",
+      startedAt: new Date(noon.getTime() - 4 * 60_000 + 1),
+      expectedSources: 0,
+    });
+    const lightweightBoundary = await createScanRun(testDb, {
+      idempotencyKey: "lightweight:at-stale-boundary",
+      runtime: "vercel",
+      trigger: "schedule",
+      startedAt: new Date(noon.getTime() - 4 * 60_000),
+      expectedSources: 0,
+    });
+    const browserFresh = await createScanRun(testDb, {
+      idempotencyKey: "browser:not-yet-stale",
+      runtime: "github_actions",
+      trigger: "schedule",
+      startedAt: new Date(noon.getTime() - 20 * 60_000 + 1),
+      expectedSources: 0,
+    });
+    const { source } = await createActiveSource("Live stale-candidate lease", "vercel");
+    const lightweightLive = await createScanRun(testDb, {
+      idempotencyKey: "lightweight:stale-but-live-lease",
+      runtime: "vercel",
+      trigger: "schedule",
+      startedAt: new Date(noon.getTime() - 5 * 60_000),
+      expectedSources: 1,
+    });
+    await leaseSources(testDb, {
+      runtime: "vercel",
+      scanRunId: lightweightLive.run.id,
+      requestedSourceId: source.id,
+      limit: 1,
+      now: new Date(noon.getTime() - 60_000),
+      leaseMs: 2 * 60_000,
+    });
+
+    expect(await listStaleScanRunIds(testDb, noon)).toEqual([
+      lightweightLive.run.id,
+      lightweightBoundary.run.id,
+    ]);
+    await expect(
+      finalizeStaleScanRun(testDb, { scanRunId: lightweightFresh.run.id, now: noon }),
+    ).resolves.toMatchObject({ finalized: false });
+    await expect(
+      finalizeStaleScanRun(testDb, { scanRunId: browserFresh.run.id, now: noon }),
+    ).resolves.toMatchObject({ finalized: false });
+    await expect(
+      finalizeStaleScanRun(testDb, { scanRunId: lightweightLive.run.id, now: noon }),
+    ).resolves.toMatchObject({ finalized: false });
+    await expect(
+      finalizeStaleScanRun(testDb, { scanRunId: lightweightBoundary.run.id, now: noon }),
+    ).resolves.toMatchObject({ finalized: true });
+    expect(await testDb.select().from(sources).where(eq(sources.id, source.id))).toEqual([
+      expect.objectContaining({
+        leaseOwner: lightweightLive.run.id,
+        leaseExpiresAt: new Date(noon.getTime() + 60_000),
+      }),
+    ]);
+  });
+
+  it("preserves the browser-only contract of the legacy stale-run entry points", async () => {
+    const lightweight = await createScanRun(testDb, {
+      idempotencyKey: "lightweight:legacy-browser-contract",
+      runtime: "vercel",
+      trigger: "manual",
+      slot: "manual",
+      startedAt: new Date(noon.getTime() - 21 * 60_000),
+      expectedSources: 0,
+    });
+
+    await expect(listStaleBrowserRunIds(testDb, noon)).resolves.toEqual([]);
+    await expect(
+      finalizeStaleBrowserRun(testDb, { scanRunId: lightweight.run.id, now: noon }),
+    ).resolves.toEqual({ finalized: false, outboxId: null, jobIds: [] });
+    await expect(
+      testDb.transaction((tx) =>
+        finalizeStaleBrowserRunInTransaction(tx, {
+          scanRunId: lightweight.run.id,
+          now: noon,
+        }),
+      ),
+    ).resolves.toEqual({ finalized: false, outboxId: null, jobIds: [] });
+    expect(await testDb.select().from(scanRuns).where(eq(scanRuns.id, lightweight.run.id))).toEqual(
+      [expect.objectContaining({ status: "running", finishedAt: null })],
+    );
   });
 
   it("stores exact succeeded and failed counts for mixed stale browser outcomes", async () => {

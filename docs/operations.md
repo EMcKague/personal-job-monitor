@@ -48,7 +48,10 @@ Diagnostics intentionally do not include response bodies, headers, credentials, 
 - **Scan now** exists only for active lightweight (`vercel`) sources in healthy/warning/failing
   states. It runs only that source with the same 240-second total budget as scheduled scanning:
   210 seconds for adapter work and retries, followed by a 30-second durable
-  persistence/finalization/outbox reserve. A terminal run finalizes and drains its immediate batch.
+  persistence/finalization/outbox reserve. A normally terminal run finalizes and drains its
+  immediate batch. If database work is still blocked at the hard boundary, the request connection
+  is terminated and uncommitted work rolls back; protected cron recovery later terminalizes the
+  running Vercel run without extending the request.
 - For a browser source, dispatch **Browser job-board scan** with its source UUID. The worker receives
   only the bounded assignment needed to scrape it and posts through bearer-protected APIs.
 - Use **Read-only live source smoke** to probe one public HTTPS URL without database or email
@@ -68,7 +71,15 @@ or workflow input.
   30-second durable tail for source failure persistence, lease release, scan finalization, immediate
   batch creation, and outbox processing. Concurrency is at most three, each network attempt remains
   capped at 20 seconds, and source leases are five minutes. Vercel's function ceiling remains 300
-  seconds.
+  seconds. Each authorized scan invocation owns an isolated database client. At 240 seconds that
+  client is force-closed, cancelling blocked PostgreSQL work and rolling back its transaction; it is
+  never cached or reused. Work committed before cancellation remains authoritative. A still-running
+  Vercel run is intentionally reconciled by a later protected cron pass after the four-minute run
+  cutoff and any live five-minute lease has expired. Recovery derives counts and matches from only
+  durable outcomes, releases owned leases, and stages the deterministic immediate outbox once.
+  Normal lightweight terminalization performs the terminal run update, owned-lease release, and
+  immediate-outbox insert in one transaction, so cancellation cannot strand a terminal run between
+  those writes.
 - Browser sources use a four-minute total budget: 210 seconds for browser work/retry and a 30-second
   protected-ingest/cleanup tail. If source work expires, the worker posts one replay-safe incomplete
   result with zero invented jobs and `time_budget_exceeded`; an API failure is recorded in the final
@@ -83,8 +94,10 @@ or workflow input.
   and therefore ineligible for automatic leasing; the independent `active` flag is not rewritten.
   Overall lightweight/browser run cutoffs are neutral and do not advance this counter. Re-enable
   only through the documented reset/override flow; do not raise the caps past the $0 design.
-- The next scheduled maintenance pass finalizes stale browser runs from durable source outcomes and
-  releases any legitimate immediate batch.
+- Each protected cron first reconciles stale Vercel and browser runs from durable source outcomes.
+  The runtime-specific fence is four minutes for Vercel and 20 minutes for browser runs, and a run
+  with any live source lease is not finalized. Recovery releases owned leases and stages any
+  legitimate immediate batch exactly once.
 - Notification delivery uses a durable, immutable message snapshot and idempotency key. Failures are
   retried after 5 minutes, 30 minutes, 2 hours, and 12 hours. The fifth failed attempt is terminal and
   remains visible; investigate before manually changing any external condition.

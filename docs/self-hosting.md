@@ -116,8 +116,13 @@ route around its 240-second internal budget. That internal budget reserves 210 s
 work/retries and 30 seconds for durable failure persistence, source-lease release, run finalization,
 immediate-batch creation, and outbox processing. Lightweight source leases last five minutes. The
 work cutoff propagates cancellation through ATS/static network requests and response bodies, so a
-hanging source cannot consume the tail. The non-Fluid Hobby maximum can be 60 seconds and is not
-sufficient. See [Vercel function duration](https://vercel.com/docs/functions/configuring-functions/duration).
+hanging source cannot consume the tail. Each authorized lightweight invocation uses an isolated
+database client; the 240-second boundary force-closes it so blocked PostgreSQL work rolls back and
+the client cannot be reused. A later protected cron reconciles any still-running Vercel run after
+the four-minute cutoff and live five-minute leases expire, releases leases, and stages the
+idempotent immediate outbox from durable outcomes. Normal terminalization commits the terminal run,
+owned-lease release, and immediate outbox in one transaction. The non-Fluid Hobby maximum can be 60
+seconds and is not sufficient. See [Vercel function duration](https://vercel.com/docs/functions/configuring-functions/duration).
 
 The same file registers six once-daily cron paths. Vercel sends `CRON_SECRET` as an Authorization
 bearer token; the handlers reject authorization before constructing database, adapter, or sender

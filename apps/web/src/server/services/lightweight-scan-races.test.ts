@@ -6,6 +6,8 @@ import {
   createScanRun,
   createSource,
   findSourceWithCompanyById,
+  finalizeStaleScanRun,
+  finalizeStaleScanRunInTransaction,
   jobEvents,
   jobs,
   jobVersions,
@@ -16,6 +18,7 @@ import {
   LightweightScanConflictError,
   markLightweightSourceAttempted,
   markLightweightSourceAttemptedInTransaction,
+  notificationOutbox,
   recordLightweightSourceScan,
   scanRuns,
   sourceScans,
@@ -29,7 +32,8 @@ import {
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { applyMigrations, testDb, truncateAll } from "../../../../../scripts/test-database";
 import { createAdapterRegistry } from "../adapter-registry";
-import { createDatabaseScanPorts } from "./database-scan-ports";
+import { createDatabaseScanPorts, createDatabaseStaleRunPorts } from "./database-scan-ports";
+import { finalizeStaleRuns } from "./finalize-stale-runs";
 import { runLightweightScan, type ScanPorts } from "./run-lightweight-scan";
 import {
   applySourceOverride,
@@ -265,12 +269,13 @@ function startProductionScan(
   });
 }
 
-function startScheduledProductionScan(
+async function startScheduledProductionScan(
   db: Database,
   sourceId: string,
   observedAt: Date,
   adapters = productionAdapters(observedAt),
 ) {
+  await finalizeStaleRuns({ now: observedAt, ports: createDatabaseStaleRunPorts(db) });
   return runLightweightScan({
     trigger: "schedule",
     slot: "morning-scan",
@@ -432,6 +437,289 @@ describe("lightweight durable-write fence", () => {
 });
 
 describe("production lightweight orchestration races", () => {
+  it("commits the immediate outbox with the terminal run before a post-scan abort", async () => {
+    const target = await createProductionSource("Atomic terminal outbox");
+    const observedAt = new Date();
+    const lifecycle = new AbortController();
+    const scanDb = createPeerDatabase();
+    const observer = createPeerDatabase();
+    try {
+      const summary = await runLightweightScan({
+        trigger: "manual",
+        slot: "manual",
+        requestedSourceId: target.id,
+        signal: lifecycle.signal,
+        now: observedAt,
+        deadlineMs: 240_000,
+        concurrency: 1,
+        ports: createDatabaseScanPorts(scanDb, {
+          adapters: productionAdapters(observedAt),
+          now: () => observedAt,
+          randomId: () => "atomic-terminal-outbox",
+          lifecycleSignal: lifecycle.signal,
+        }),
+      });
+
+      lifecycle.abort(new Error("post-terminal notification tail expired"));
+      await scanDb.$client.end({ timeout: 0 });
+
+      const [event] = await observer.select().from(jobEvents);
+      if (!event) throw new Error("atomic terminal event missing");
+      expect(summary.newApplyNowJobIds).toEqual([event.jobId]);
+      expect(await observer.select().from(scanRuns)).toEqual([
+        expect.objectContaining({
+          id: summary.scanRunId,
+          status: "complete",
+          finishedAt: observedAt,
+        }),
+      ]);
+      expect(await observer.select().from(notificationOutbox)).toEqual([
+        expect.objectContaining({
+          payload: { scanRunId: summary.scanRunId, jobIds: [event.jobId] },
+          status: "pending",
+          nextAttemptAt: observedAt,
+        }),
+      ]);
+      expect(await findSourceWithCompanyById(observer, target.id)).toMatchObject({
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      });
+    } finally {
+      await scanDb.$client.end({ timeout: 0 });
+      await observer.close();
+    }
+  });
+
+  it("rolls back terminalization when cancellation interrupts atomic outbox staging", async () => {
+    const target = await createProductionSource("Cancelled atomic terminal outbox");
+    const observedAt = new Date();
+    const lifecycle = new AbortController();
+    const scanDb = createPeerDatabase();
+    const blocker = createPeerDatabase();
+    const observer = createPeerDatabase();
+    const ports = createDatabaseScanPorts(scanDb, {
+      adapters: productionAdapters(observedAt),
+      now: () => observedAt,
+      randomId: () => "cancelled-atomic-terminal-outbox",
+      lifecycleSignal: lifecycle.signal,
+    });
+    let scanOutcome!: Promise<{ error: unknown }>;
+    try {
+      await blocker.$client.begin(async (transaction) => {
+        await transaction.unsafe('lock table "notification_outbox" in access exclusive mode');
+        const scan = runLightweightScan({
+          trigger: "manual",
+          slot: "manual",
+          requestedSourceId: target.id,
+          signal: lifecycle.signal,
+          now: observedAt,
+          deadlineMs: 240_000,
+          concurrency: 1,
+          ports,
+        });
+        scanOutcome = scan.then(
+          () => ({ error: new Error("scan unexpectedly completed") }),
+          (error: unknown) => ({ error }),
+        );
+        await waitForBlockedQuery(observer, "notification_outbox");
+
+        lifecycle.abort(new Error("terminal outbox lifecycle expired"));
+      });
+      await scanDb.$client.end({ timeout: 0 });
+      const { error } = await scanOutcome;
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).not.toBe("scan unexpectedly completed");
+
+      const [event] = await observer.select().from(jobEvents);
+      const [running] = await observer.select().from(scanRuns);
+      if (!event || !running) throw new Error("cancelled terminal fixture missing");
+      expect(running).toMatchObject({ status: "running", finishedAt: null });
+      expect(await observer.$count(notificationOutbox)).toBe(0);
+
+      const recoveredAt = new Date(observedAt.getTime() + 5 * 60_000);
+      await expect(
+        finalizeStaleScanRun(observer, { scanRunId: running.id, now: recoveredAt }),
+      ).resolves.toMatchObject({ finalized: true, jobIds: [event.jobId] });
+      await expect(
+        finalizeStaleScanRun(observer, { scanRunId: running.id, now: recoveredAt }),
+      ).resolves.toMatchObject({ finalized: false });
+      expect(await observer.select().from(notificationOutbox)).toEqual([
+        expect.objectContaining({
+          payload: { scanRunId: running.id, jobIds: [event.jobId] },
+          status: "pending",
+        }),
+      ]);
+    } finally {
+      lifecycle.abort(new Error("terminal outbox test cleanup"));
+      await scanOutcome?.catch(() => undefined);
+      await scanDb.$client.end({ timeout: 0 });
+      await blocker.close();
+      await observer.close();
+    }
+  });
+
+  it("rolls back a blocked ingest when the enclosing lifecycle expires", async () => {
+    const target = await createProductionSource("Cancelled blocked ingest");
+    const observedAt = new Date();
+    const lifecycle = new AbortController();
+    const scrapeStarted = deferred();
+    const allowResult = deferred();
+    const scanDb = createPeerDatabase();
+    const blocker = createPeerDatabase();
+    const observer = createPeerDatabase();
+    const adapters = productionAdapters(observedAt, async () => {
+      scrapeStarted.resolve();
+      await allowResult.promise;
+    });
+    const [{ pid: scanBackendPid }] = await scanDb.$client<{ pid: number }[]>`
+      select pg_backend_pid()::int as pid
+    `;
+    if (scanBackendPid === undefined) throw new Error("scan backend PID missing");
+    const ports = createDatabaseScanPorts(scanDb, {
+      adapters,
+      now: () => observedAt,
+      randomId: () => "cancelled-blocked-ingest",
+      lifecycleSignal: lifecycle.signal,
+    } as Parameters<typeof createDatabaseScanPorts>[1] & {
+      lifecycleSignal: AbortSignal;
+    });
+    const scan = runLightweightScan({
+      trigger: "manual",
+      slot: "manual",
+      requestedSourceId: target.id,
+      signal: lifecycle.signal,
+      now: observedAt,
+      deadlineMs: 240_000,
+      concurrency: 1,
+      ports,
+    });
+    const lifecycleExpired = new Error("test lightweight lifecycle expired");
+    const bounded = Promise.race([
+      scan,
+      new Promise<never>((_resolve, reject) => {
+        lifecycle.signal.addEventListener("abort", () => reject(lifecycleExpired), {
+          once: true,
+        });
+      }),
+    ]);
+
+    try {
+      await scrapeStarted.promise;
+      const [run] = await testDb.select().from(scanRuns);
+      if (!run) throw new Error("running lightweight scan missing");
+      await blocker.$client.begin(async (transaction) => {
+        await transaction.unsafe('select id from "scan_runs" where id = $1 for update', [run.id]);
+        allowResult.resolve();
+        await waitForBlockedQuery(observer, "scan_runs");
+
+        lifecycle.abort(lifecycleExpired);
+        await expect(bounded).rejects.toBe(lifecycleExpired);
+      });
+      await scan.catch(() => undefined);
+
+      expect(await testDb.$count(sourceScans)).toBe(0);
+      expect(await testDb.$count(jobs)).toBe(0);
+      expect(await testDb.$count(jobVersions)).toBe(0);
+      expect(await testDb.$count(jobEvents)).toBe(0);
+      expect(await testDb.$count(notificationOutbox)).toBe(0);
+      expect(await findSourceWithCompanyById(testDb, target.id)).toMatchObject({
+        status: "healthy",
+        consecutiveFailures: 0,
+        consecutiveBudgetFailures: 0,
+        lastSucceededAt: null,
+        lastJobCount: null,
+        leaseOwner: run.id,
+      });
+      const [connection] = await observer.$client<{ count: number }[]>`
+        select count(*)::int as count
+        from pg_stat_activity
+        where pid = ${scanBackendPid}
+      `;
+      expect(connection?.count).toBe(0);
+    } finally {
+      allowResult.resolve();
+      await scanDb.$client.end({ timeout: 0 });
+      await blocker.close();
+      await observer.close();
+    }
+  });
+
+  it("lets lightweight ingestion holding the run lock commit before stale recovery", async () => {
+    const fixture = await createFixture("Lightweight ingest wins stale race");
+    const finalizer = createPeerDatabase();
+    const observer = createPeerDatabase();
+    let finalization!: ReturnType<typeof finalizeStaleScanRun>;
+    try {
+      await testDb.transaction(async (tx) => {
+        await ingestLightweightScrapeResultWithSourceScanInTransaction(tx, fixture.input);
+        finalization = finalizeStaleScanRun(finalizer, {
+          scanRunId: fixture.scanRunId,
+          now: new Date(fixture.observedAt.getTime() + 5 * 60_000),
+        });
+        await waitForBlockedQuery(observer, "scan_runs");
+      });
+
+      await expect(finalization).resolves.toMatchObject({ finalized: true });
+      const [event] = await testDb.select().from(jobEvents);
+      if (!event) throw new Error("ingest-first lightweight event missing");
+      expect(await testDb.select().from(notificationOutbox)).toEqual([
+        expect.objectContaining({
+          payload: { scanRunId: fixture.scanRunId, jobIds: [event.jobId] },
+          status: "pending",
+        }),
+      ]);
+      expect(await testDb.select().from(scanRuns)).toEqual([
+        expect.objectContaining({
+          id: fixture.scanRunId,
+          status: "partial",
+          completedSources: 1,
+        }),
+      ]);
+    } finally {
+      await finalizer.close();
+      await observer.close();
+    }
+  });
+
+  it("rejects lightweight ingestion when stale recovery holds and wins the run lock", async () => {
+    const fixture = await createFixture("Lightweight finalizer wins stale race");
+    const ingester = createPeerDatabase();
+    const observer = createPeerDatabase();
+    let lateIngestion!: Promise<unknown>;
+    try {
+      await testDb.transaction(async (tx) => {
+        await expect(
+          finalizeStaleScanRunInTransaction(tx, {
+            scanRunId: fixture.scanRunId,
+            now: new Date(fixture.observedAt.getTime() + 5 * 60_000),
+          }),
+        ).resolves.toMatchObject({ finalized: true });
+        lateIngestion = ingester.transaction((peerTx) =>
+          ingestLightweightScrapeResultWithSourceScanInTransaction(peerTx, fixture.input),
+        );
+        await waitForBlockedQuery(observer, "scan_runs");
+      });
+
+      await expect(lateIngestion).rejects.toBeInstanceOf(LightweightScanConflictError);
+      await expect(lateIngestion).rejects.toMatchObject({ code: "scan_already_finalized" });
+      expect(await testDb.$count(sourceScans)).toBe(0);
+      expect(await testDb.$count(jobs)).toBe(0);
+      expect(await testDb.$count(jobVersions)).toBe(0);
+      expect(await testDb.$count(jobEvents)).toBe(0);
+      expect(await testDb.$count(notificationOutbox)).toBe(0);
+      expect(await testDb.select().from(scanRuns)).toEqual([
+        expect.objectContaining({ id: fixture.scanRunId, status: "partial" }),
+      ]);
+      expect(await findSourceWithCompanyById(testDb, fixture.source.id)).toMatchObject({
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      });
+    } finally {
+      await ingester.close();
+      await observer.close();
+    }
+  });
+
   it("returns one durable successful result when stale finalization queues behind ingestion", async () => {
     const target = await createProductionSource("Durable ingest-first finalization");
     const startedAt = new Date();
@@ -466,9 +754,9 @@ describe("production lightweight orchestration races", () => {
         newApplyNowJobIds: [event.jobId],
         newGoalJobIds: [],
       });
-      expect(staleDuplicate).toEqual({ ...original, skipped: true });
+      expect(staleDuplicate).toMatchObject({ scanRunId: original.scanRunId, skipped: true });
       expect(run).toMatchObject({
-        status: "complete",
+        status: "partial",
         expectedSources: 1,
         completedSources: 1,
         summary: {
@@ -502,7 +790,7 @@ describe("production lightweight orchestration races", () => {
   it("returns one durable failure when stale finalization locks the run before ingestion", async () => {
     const target = await createProductionSource("Durable terminal-first finalization");
     const startedAt = new Date();
-    const staleAt = new Date(startedAt.getTime() + 240_000);
+    const staleAt = new Date(startedAt.getTime() + 300_000);
     const scrapeStarted = deferred();
     const allowResult = deferred();
     const blocker = createPeerDatabase();
@@ -541,7 +829,7 @@ describe("production lightweight orchestration races", () => {
       });
       expect(staleDuplicate).toEqual({ ...original, skipped: true });
       expect(run).toMatchObject({
-        status: "failed",
+        status: "partial",
         expectedSources: 1,
         completedSources: 0,
         summary: {

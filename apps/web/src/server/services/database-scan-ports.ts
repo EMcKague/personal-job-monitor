@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import {
   createScanRun,
   finalizeLightweightScanRun,
-  finalizeStaleBrowserRun as finalizeStaleBrowserRunInDatabase,
+  finalizeStaleScanRun as finalizeStaleRunInDatabase,
   ingestLightweightScrapeResultWithSourceScanAndHealth,
   leaseSources,
-  listStaleBrowserRunIds,
+  listStaleScanRunIds,
   markLightweightSourceAttempted,
   recordLightweightSourceScan,
   releaseSourceLease,
@@ -19,6 +19,7 @@ import type { LeasedScanSource, ScanPorts } from "./run-lightweight-scan";
 
 type RuntimeDependencies = {
   adapters: AdapterRegistry;
+  lifecycleSignal?: AbortSignal;
   now?: () => Date;
   random?: () => number;
   randomId?: () => string;
@@ -46,6 +47,11 @@ export function createDatabaseScanPorts(
   db: Database,
   dependencies: RuntimeDependencies,
 ): ScanPorts {
+  const terminateDatabase = (): void => {
+    void db.$client.end({ timeout: 0 }).catch(() => undefined);
+  };
+  if (dependencies.lifecycleSignal?.aborted) terminateDatabase();
+  else dependencies.lifecycleSignal?.addEventListener("abort", terminateDatabase, { once: true });
   const leasedRows = new Map<string, SourceWithCompany>();
   const now = dependencies.now ?? (() => new Date());
 
@@ -135,9 +141,9 @@ export function createDatabaseScanPorts(
 
 export function createDatabaseStaleRunPorts(db: Database): StaleRunPorts {
   return {
-    listCandidateRunIds: ({ now }) => listStaleBrowserRunIds(db, now),
-    async finalizeStaleBrowserRun(input) {
-      const { finalized, outboxId } = await finalizeStaleBrowserRunInDatabase(db, input);
+    listCandidateRunIds: ({ now }) => listStaleScanRunIds(db, now),
+    async finalizeStaleRun(input) {
+      const { finalized, outboxId } = await finalizeStaleRunInDatabase(db, input);
       return { finalized, outboxId };
     },
   };

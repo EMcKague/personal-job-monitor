@@ -25,9 +25,13 @@ flowchart LR
 
 The lightweight scanner uses 210 seconds for adapter work plus a 30-second durable tail inside a
 300-second Vercel function ceiling. Fluid Compute is required: the non-Fluid Hobby maximum can be
-only 60 seconds. Browser work uses 19 minutes plus a one-minute completion reserve inside its
-20-minute worker budget, with four minutes per source (210 seconds work plus a 30-second ingest tail),
-a 21-minute durable assignment lease, and a 30-minute GitHub job safety cap.
+only 60 seconds. At the 240-second hard boundary, the request-scoped database client is terminated
+so uncommitted work rolls back. Normal terminalization commits the run, owned-lease release, and
+deterministic immediate outbox atomically; the next protected cron pass reconciles any still-running
+Vercel run after its runtime cutoff and live leases expire. Browser work uses 19 minutes plus a
+one-minute completion reserve inside its 20-minute worker budget, with four minutes per source (210
+seconds work plus a 30-second ingest tail), a 21-minute durable assignment lease, and a 30-minute
+GitHub job safety cap.
 
 ## Local quick start
 

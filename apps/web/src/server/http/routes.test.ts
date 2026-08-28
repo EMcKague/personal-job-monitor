@@ -979,12 +979,35 @@ describe("protected cron routes", () => {
     expect(slots).toEqual(["evening-scan"]);
   });
 
+  it("uses a fresh clock value to process an outbox staged at scan completion", async () => {
+    const finishedAt = new Date(morning.getTime() + 10_000);
+    const now = vi.fn(() => finishedAt).mockReturnValueOnce(morning);
+    const processedAt: Date[] = [];
+    const handler = createLightweightCronHandler(
+      lightweightDependencies({
+        now,
+        processNotificationOutbox: async (tailNow) => {
+          processedAt.push(tailNow);
+          return { claimed: 1, delivered: 1, failed: 0 };
+        },
+      }),
+    );
+
+    const response = await handler(cron("/api/cron/scan-lightweight"));
+
+    expect(response.status).toBe(200);
+    expect(now).toHaveBeenCalledTimes(2);
+    expect(processedAt).toEqual([finishedAt]);
+  });
+
   it("forwards the request cancellation signal into lightweight scan orchestration", async () => {
     let scanSignal: AbortSignal | undefined;
+    let lifecycleSignal: AbortSignal | undefined;
     const handler = createLightweightCronHandler(
       lightweightDependencies({
         runLightweightScan: async (input) => {
           scanSignal = (input as typeof input & { signal?: AbortSignal }).signal;
+          lifecycleSignal = input.lifecycleSignal;
           return {
             scanRunId: RUN_ID,
             skipped: false,
@@ -1006,6 +1029,8 @@ describe("protected cron routes", () => {
 
     expect(response.status).toBe(200);
     expect(scanSignal).toBe(request.signal);
+    expect(lifecycleSignal).toBeInstanceOf(AbortSignal);
+    expect(lifecycleSignal).not.toBe(request.signal);
   });
 
   it("aborts a hanging notification tail at the total lightweight lifecycle deadline", async () => {

@@ -12,7 +12,7 @@ function fakePorts(candidateIds: string[]) {
   const calls: Array<{ scanRunId: string; now: Date }> = [];
   const ports: StaleRunPorts = {
     listCandidateRunIds: async () => candidateIds,
-    finalizeStaleBrowserRun: async (input) => {
+    finalizeStaleRun: async (input) => {
       calls.push(input);
       if (finalized.has(input.scanRunId)) {
         return { finalized: false, outboxId: null };
@@ -53,7 +53,7 @@ describe("finalizeStaleRuns", () => {
   it("finalizes an empty-match run without fabricating an outbox", async () => {
     const ports: StaleRunPorts = {
       listCandidateRunIds: async () => [RUN_IDS[0]],
-      finalizeStaleBrowserRun: async () => ({ finalized: true, outboxId: null }),
+      finalizeStaleRun: async () => ({ finalized: true, outboxId: null }),
     };
 
     await expect(finalizeStaleRuns({ now: NOW, ports })).resolves.toEqual({

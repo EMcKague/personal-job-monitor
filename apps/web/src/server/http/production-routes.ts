@@ -40,14 +40,18 @@ import { UnauthorizedRequestError, requireBearer } from "./authorization";
 import { safeErrorResponse } from "./responses";
 
 type WebRuntime = {
-  env: WebEnv;
   db: Database;
+} & WebServices;
+
+type WebServices = {
+  env: WebEnv;
   sender: EmailSender;
   adapters: AdapterRegistry;
   now(): Date;
 };
 
 let cachedRuntime: WebRuntime | undefined;
+let cachedServices: WebServices | undefined;
 
 type BearerSecretName = "CRON_SECRET" | "SCRAPER_INGEST_SECRET";
 
@@ -74,15 +78,13 @@ async function withProductionBearer(
   }
 }
 
-function runtime(): WebRuntime {
-  if (cachedRuntime) return cachedRuntime;
+function services(): WebServices {
+  if (cachedServices) return cachedServices;
   const env = parseWebEnv(process.env);
-  const db = createDatabase(env.DATABASE_URL);
   const e2eRuntime = createE2eServerRuntime(process.env);
   const safeFetch = e2eRuntime?.fetch ?? createSafeFetch({ resolve: resolveHost });
-  cachedRuntime = {
+  cachedServices = {
     env,
-    db,
     sender: e2eRuntime?.sender ?? createResendSender(env.RESEND_API_KEY),
     adapters: createAdapterRegistry([
       createGreenhouseAdapter(safeFetch),
@@ -91,6 +93,16 @@ function runtime(): WebRuntime {
       createStaticHtmlAdapter(safeFetch),
     ]),
     now: e2eRuntime?.now ?? (() => new Date()),
+  };
+  return cachedServices;
+}
+
+function runtime(): WebRuntime {
+  if (cachedRuntime) return cachedRuntime;
+  const shared = services();
+  cachedRuntime = {
+    ...shared,
+    db: createDatabase(shared.env.DATABASE_URL),
   };
   return cachedRuntime;
 }
@@ -159,27 +171,32 @@ export async function handleScraperComplete(request: Request): Promise<Response>
 
 export async function handleLightweightCron(request: Request): Promise<Response> {
   return withProductionBearer(request, "CRON_SECRET", async () => {
-    const { db, env, sender, adapters, now } = runtime();
-    return await createLightweightCronHandler({
-      secret: env.CRON_SECRET,
-      now,
-      finalizeStaleRuns: ({ now }) =>
-        finalizeStaleRuns({ now, ports: createDatabaseStaleRunPorts(db) }),
-      runLightweightScan: ({ trigger, slot, now, signal }) =>
-        runLightweightScan({
-          trigger,
-          slot,
-          now,
-          signal,
-          deadlineMs: LIGHTWEIGHT_SCAN_BUDGET_MS,
-          concurrency: LIGHTWEIGHT_MAX_CONCURRENCY,
-          ports: createDatabaseScanPorts(db, { adapters }),
-        }),
-      isScanRunTerminal: (scanRunId) => isScanRunTerminal(db, scanRunId),
-      finalizeImmediateBatch: (scanRunId) => finalizeImmediateBatch(db, scanRunId),
-      processNotificationOutbox: (now, options) =>
-        processNotificationOutbox(db, sender, now, undefined, options?.signal),
-    })(request);
+    const { env, sender, adapters, now } = services();
+    const db = createDatabase(env.DATABASE_URL);
+    try {
+      return await createLightweightCronHandler({
+        secret: env.CRON_SECRET,
+        now,
+        finalizeStaleRuns: ({ now }) =>
+          finalizeStaleRuns({ now, ports: createDatabaseStaleRunPorts(db) }),
+        runLightweightScan: ({ trigger, slot, now, signal, lifecycleSignal }) =>
+          runLightweightScan({
+            trigger,
+            slot,
+            now,
+            signal,
+            deadlineMs: LIGHTWEIGHT_SCAN_BUDGET_MS,
+            concurrency: LIGHTWEIGHT_MAX_CONCURRENCY,
+            ports: createDatabaseScanPorts(db, { adapters, lifecycleSignal }),
+          }),
+        isScanRunTerminal: (scanRunId) => isScanRunTerminal(db, scanRunId),
+        finalizeImmediateBatch: (scanRunId) => finalizeImmediateBatch(db, scanRunId),
+        processNotificationOutbox: (now, options) =>
+          processNotificationOutbox(db, sender, now, undefined, options?.signal),
+      })(request);
+    } finally {
+      await db.$client.end({ timeout: 0 });
+    }
   });
 }
 

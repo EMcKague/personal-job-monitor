@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const runtimeMocks = vi.hoisted(() => ({
   parseWebEnv: vi.fn(),
   createDatabase: vi.fn(),
+  createE2eServerRuntime: vi.fn(),
   createResendSender: vi.fn(),
   createSafeFetch: vi.fn(),
   createAdapter: vi.fn(() => ({ adapterType: "test", scrape: vi.fn() })),
@@ -21,6 +22,10 @@ vi.mock("@job-monitor/adapters", () => ({
 }));
 
 vi.mock("@job-monitor/email", () => ({ createResendSender: runtimeMocks.createResendSender }));
+
+vi.mock("../e2e-runtime", () => ({
+  createE2eServerRuntime: runtimeMocks.createE2eServerRuntime,
+}));
 
 vi.mock("@job-monitor/db", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@job-monitor/db")>()),
@@ -71,6 +76,7 @@ beforeEach(() => {
   runtimeMocks.parseWebEnv.mockImplementation(() => {
     throw new Error("unrelated full runtime configuration is invalid");
   });
+  runtimeMocks.createE2eServerRuntime.mockReturnValue(null);
   let adapterIndex = 0;
   runtimeMocks.createAdapter.mockImplementation(() => ({
     adapterType: `test-${adapterIndex++}`,
@@ -164,5 +170,97 @@ describe("production route authorization boundary", () => {
     expect(await response.json()).toEqual({ scanRunId: RUN_ID, sources: [] });
     expect(runtimeMocks.parseWebEnv).toHaveBeenCalledTimes(1);
     expect(runtimeMocks.createDatabase).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses and force-closes a fresh database client for every authorized lightweight cron", async () => {
+    const clients = Array.from({ length: 2 }, () => ({
+      $client: { end: vi.fn(async () => undefined) },
+    }));
+    runtimeMocks.parseWebEnv.mockReturnValue({
+      DATABASE_URL: "postgresql://isolated-lightweight",
+      AUTH_SECRET: "a".repeat(32),
+      AUTH_GOOGLE_ID: "google-id",
+      AUTH_GOOGLE_SECRET: "google-secret",
+      ADMIN_EMAIL: "owner@example.com",
+      RESEND_API_KEY: "re_test",
+      RESEND_FROM: "Job Monitor <jobs@example.com>",
+      NOTIFICATION_EMAIL: "owner@example.com",
+      APP_URL: "https://monitor.example.com",
+      CRON_SECRET,
+      SCRAPER_INGEST_SECRET: SCRAPER_SECRET,
+    });
+    runtimeMocks.createDatabase.mockReturnValueOnce(clients[0]).mockReturnValueOnce(clients[1]);
+    runtimeMocks.createE2eServerRuntime.mockReturnValue({
+      fetch: vi.fn(),
+      now: () => new Date("2026-08-26T13:00:00.000Z"),
+      sender: { send: vi.fn() },
+    });
+    const { handleLightweightCron } = await productionRoutes();
+
+    const first = await handleLightweightCron(request("/api/cron/scan-lightweight", CRON_SECRET));
+    const second = await handleLightweightCron(request("/api/cron/scan-lightweight", CRON_SECRET));
+
+    expect(await first.json()).toEqual({ skipped: true, reason: "outside_local_slot" });
+    expect(await second.json()).toEqual({ skipped: true, reason: "outside_local_slot" });
+    expect(runtimeMocks.createDatabase).toHaveBeenCalledTimes(2);
+    expect(clients[0]?.$client.end).toHaveBeenCalledWith({ timeout: 0 });
+    expect(clients[1]?.$client.end).toHaveBeenCalledWith({ timeout: 0 });
+  });
+
+  it("keeps other protected routes on a separate cached runtime after lightweight cleanup", async () => {
+    const lightweightClient = { $client: { end: vi.fn(async () => undefined) } };
+    const sharedClient = { $client: { end: vi.fn(async () => undefined) } };
+    runtimeMocks.parseWebEnv.mockReturnValue({
+      DATABASE_URL: "postgresql://runtime-boundaries",
+      AUTH_SECRET: "a".repeat(32),
+      AUTH_GOOGLE_ID: "google-id",
+      AUTH_GOOGLE_SECRET: "google-secret",
+      ADMIN_EMAIL: "owner@example.com",
+      RESEND_API_KEY: "re_test",
+      RESEND_FROM: "Job Monitor <jobs@example.com>",
+      NOTIFICATION_EMAIL: "owner@example.com",
+      APP_URL: "https://monitor.example.com",
+      CRON_SECRET,
+      SCRAPER_INGEST_SECRET: SCRAPER_SECRET,
+    });
+    runtimeMocks.createDatabase
+      .mockReturnValueOnce(lightweightClient)
+      .mockReturnValueOnce(sharedClient);
+    runtimeMocks.createE2eServerRuntime.mockReturnValue({
+      fetch: vi.fn(),
+      now: () => new Date("2026-08-26T13:00:00.000Z"),
+      sender: { send: vi.fn() },
+    });
+    runtimeMocks.createScanRun.mockResolvedValue({
+      created: true,
+      run: {
+        id: RUN_ID,
+        idempotencyKey: "browser:manual:30000000-0000-4000-8000-000000000001",
+        runtime: "github_actions",
+        trigger: "manual",
+        slot: "manual",
+        localDate: null,
+        status: "running",
+        startedAt: morning,
+        finishedAt: null,
+        expectedSources: 0,
+        completedSources: 0,
+        summary: {},
+      },
+    });
+    runtimeMocks.leaseSources.mockResolvedValue([]);
+    const { handleLightweightCron, handleScraperSources } = await productionRoutes();
+
+    await handleLightweightCron(request("/api/cron/scan-lightweight", CRON_SECRET));
+    await handleScraperSources(request("/api/internal/scraper/sources", SCRAPER_SECRET));
+    await handleScraperSources(request("/api/internal/scraper/sources", SCRAPER_SECRET));
+
+    expect(runtimeMocks.createDatabase).toHaveBeenCalledTimes(2);
+    expect(lightweightClient.$client.end).toHaveBeenCalledWith({ timeout: 0 });
+    expect(sharedClient.$client.end).not.toHaveBeenCalled();
+    expect(runtimeMocks.createScanRun.mock.calls.map(([db]) => db)).toEqual([
+      sharedClient,
+      sharedClient,
+    ]);
   });
 });

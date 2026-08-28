@@ -285,6 +285,7 @@ export type LightweightCronDependencies = {
     slot: "morning-scan" | "evening-scan";
     now: Date;
     signal: AbortSignal;
+    lifecycleSignal: AbortSignal;
   }): Promise<ScanSummary>;
   isScanRunTerminal(scanRunId: string): Promise<boolean>;
   finalizeImmediateBatch(scanRunId: string): Promise<void>;
@@ -340,6 +341,7 @@ export function createLightweightCronHandler(dependencies: LightweightCronDepend
             slot,
             now,
             signal: request.signal,
+            lifecycleSignal: lifecycleController.signal,
           }),
         );
         const terminal =
@@ -353,7 +355,9 @@ export function createLightweightCronHandler(dependencies: LightweightCronDepend
           );
         }
         const notifications = await runWithinLifecycle(lifecycleController.signal, () =>
-          dependencies.processNotificationOutbox(now, { signal: lifecycleController.signal }),
+          dependencies.processNotificationOutbox(dependencies.now(), {
+            signal: lifecycleController.signal,
+          }),
         );
         return jsonResponse({ ...summary, notifications });
       } finally {

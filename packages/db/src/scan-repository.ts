@@ -1,5 +1,5 @@
-import { and, eq, gt, lte, sql } from "drizzle-orm";
-import { BROWSER_RUN_BUDGET_MS } from "@job-monitor/core";
+import { and, eq, gt, lte, or, sql } from "drizzle-orm";
+import { BROWSER_RUN_BUDGET_MS, LIGHTWEIGHT_SCAN_BUDGET_MS } from "@job-monitor/core";
 import type { Database } from "./client";
 import { BrowserIngestionConflictError } from "./ingest-result";
 import type { JobTransaction } from "./job-repository";
@@ -139,7 +139,7 @@ export async function completeBrowserScanRun(
       throw new BrowserIngestionConflictError("scan_not_browser");
     }
     if (run.status !== "running") {
-      await releaseBrowserRunLeases(tx, run.id, input.finishedAt);
+      await releaseRunLeases(tx, run.id, input.finishedAt);
       return { finalized: false, run };
     }
 
@@ -164,12 +164,12 @@ export async function completeBrowserScanRun(
       finishedAt: input.finishedAt,
       summary: { sourcesSucceeded, sourcesFailed },
     });
-    await releaseBrowserRunLeases(tx, run.id, input.finishedAt);
+    await releaseRunLeases(tx, run.id, input.finishedAt);
     return completed;
   });
 }
 
-async function releaseBrowserRunLeases(
+async function releaseRunLeases(
   tx: JobTransaction,
   scanRunId: string,
   releasedAt: Date,
@@ -178,6 +178,37 @@ async function releaseBrowserRunLeases(
     .update(sources)
     .set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: releasedAt })
     .where(eq(sources.leaseOwner, scanRunId));
+}
+
+async function stageImmediateOutboxInTransaction(
+  tx: JobTransaction,
+  scanRunId: string,
+  jobIds: readonly string[],
+  queuedAt: Date,
+): Promise<string | null> {
+  const details = immediateOutboxDetails(scanRunId, jobIds);
+  if (!details) return null;
+  const [outbox] = await tx
+    .insert(notificationOutbox)
+    .values({
+      type: "immediate",
+      idempotencyKey: details.idempotencyKey,
+      payload: details.payload,
+      nextAttemptAt: queuedAt,
+      createdAt: queuedAt,
+      updatedAt: queuedAt,
+    })
+    .onConflictDoNothing({ target: notificationOutbox.idempotencyKey })
+    .returning({ id: notificationOutbox.id });
+  if (outbox) return outbox.id;
+
+  const [existing] = await tx
+    .select({ id: notificationOutbox.id })
+    .from(notificationOutbox)
+    .where(eq(notificationOutbox.idempotencyKey, details.idempotencyKey))
+    .limit(1);
+  if (!existing) throw new Error(`immediate outbox could not be reloaded: ${scanRunId}`);
+  return existing.id;
 }
 
 export async function finalizeLightweightScanRun(
@@ -224,7 +255,12 @@ export async function finalizeLightweightScanRunInTransaction(
     newApplyNowJobIds,
     newGoalJobIds,
   };
-  if (run.status !== "running") return { finalized: false, run, summary };
+  if (run.status !== "running") {
+    const queuedAt = run.finishedAt ?? input.finishedAt;
+    await releaseRunLeases(tx, run.id, queuedAt);
+    await stageImmediateOutboxInTransaction(tx, run.id, newApplyNowJobIds, queuedAt);
+    return { finalized: false, run, summary };
+  }
 
   const status: Exclude<ScanStatus, "running"> =
     run.expectedSources === 0 || outcomes.succeeded === run.expectedSources
@@ -242,10 +278,17 @@ export async function finalizeLightweightScanRunInTransaction(
     })
     .where(and(eq(scanRuns.id, run.id), eq(scanRuns.status, "running")))
     .returning();
-  if (completed) return { finalized: true, run: completed, summary };
+  if (completed) {
+    await releaseRunLeases(tx, run.id, input.finishedAt);
+    await stageImmediateOutboxInTransaction(tx, run.id, newApplyNowJobIds, input.finishedAt);
+    return { finalized: true, run: completed, summary };
+  }
 
   const [existing] = await tx.select().from(scanRuns).where(eq(scanRuns.id, run.id)).limit(1);
   if (!existing) throw new Error(`scan run not found after finalization: ${run.id}`);
+  const queuedAt = existing.finishedAt ?? input.finishedAt;
+  await releaseRunLeases(tx, run.id, queuedAt);
+  await stageImmediateOutboxInTransaction(tx, run.id, newApplyNowJobIds, queuedAt);
   return { finalized: false, run: existing, summary };
 }
 
@@ -310,6 +353,26 @@ async function countDurableSourceOutcomes(
   };
 }
 
+export async function listStaleScanRunIds(db: Database, now: Date): Promise<string[]> {
+  const browserCutoff = new Date(now.getTime() - BROWSER_RUN_BUDGET_MS);
+  const lightweightCutoff = new Date(now.getTime() - LIGHTWEIGHT_SCAN_BUDGET_MS);
+  const rows = await db
+    .select({ id: scanRuns.id })
+    .from(scanRuns)
+    .where(
+      and(
+        eq(scanRuns.status, "running"),
+        or(
+          and(eq(scanRuns.runtime, "github_actions"), lte(scanRuns.startedAt, browserCutoff)),
+          and(eq(scanRuns.runtime, "vercel"), lte(scanRuns.startedAt, lightweightCutoff)),
+        ),
+      ),
+    )
+    .orderBy(scanRuns.startedAt, scanRuns.id);
+  return rows.map(({ id }) => id);
+}
+
+/** @deprecated Use listStaleScanRunIds for cross-runtime recovery. */
 export async function listStaleBrowserRunIds(db: Database, now: Date): Promise<string[]> {
   const cutoff = new Date(now.getTime() - BROWSER_RUN_BUDGET_MS);
   const rows = await db
@@ -326,16 +389,37 @@ export async function listStaleBrowserRunIds(db: Database, now: Date): Promise<s
   return rows.map(({ id }) => id);
 }
 
+function runBudgetMs(runtime: SourceRuntime): number {
+  return runtime === "github_actions" ? BROWSER_RUN_BUDGET_MS : LIGHTWEIGHT_SCAN_BUDGET_MS;
+}
+
+export async function finalizeStaleScanRun(
+  db: Database,
+  input: { scanRunId: string; now: Date },
+): Promise<{ finalized: boolean; outboxId: string | null; jobIds: string[] }> {
+  return db.transaction((tx) => finalizeStaleScanRunInTransaction(tx, input));
+}
+
 export async function finalizeStaleBrowserRun(
   db: Database,
   input: { scanRunId: string; now: Date },
 ): Promise<{ finalized: boolean; outboxId: string | null; jobIds: string[] }> {
-  return db.transaction((tx) => finalizeStaleBrowserRunInTransaction(tx, input));
+  return db.transaction((tx) =>
+    finalizeStaleScanRunInTransactionForRuntime(tx, input, "github_actions"),
+  );
 }
 
-export async function finalizeStaleBrowserRunInTransaction(
+export async function finalizeStaleScanRunInTransaction(
   tx: JobTransaction,
   input: { scanRunId: string; now: Date },
+): Promise<{ finalized: boolean; outboxId: string | null; jobIds: string[] }> {
+  return finalizeStaleScanRunInTransactionForRuntime(tx, input);
+}
+
+async function finalizeStaleScanRunInTransactionForRuntime(
+  tx: JobTransaction,
+  input: { scanRunId: string; now: Date },
+  expectedRuntime?: SourceRuntime,
 ): Promise<{ finalized: boolean; outboxId: string | null; jobIds: string[] }> {
   const [run] = await tx
     .select()
@@ -345,9 +429,9 @@ export async function finalizeStaleBrowserRunInTransaction(
     .for("update");
   if (
     !run ||
-    run.runtime !== "github_actions" ||
+    (expectedRuntime !== undefined && run.runtime !== expectedRuntime) ||
     run.status !== "running" ||
-    run.startedAt.getTime() + BROWSER_RUN_BUDGET_MS > input.now.getTime()
+    run.startedAt.getTime() + runBudgetMs(run.runtime) > input.now.getTime()
   ) {
     return { finalized: false, outboxId: null, jobIds: [] };
   }
@@ -360,17 +444,22 @@ export async function finalizeStaleBrowserRunInTransaction(
   if (liveLease) return { finalized: false, outboxId: null, jobIds: [] };
 
   const discovered = await tx
-    .select({ jobId: jobEvents.jobId })
+    .select({ jobId: jobEvents.jobId, matchCategory: jobEvents.matchCategory })
     .from(jobEvents)
-    .where(
-      and(
-        eq(jobEvents.scanRunId, run.id),
-        eq(jobEvents.eventType, "discovered"),
-        eq(jobEvents.matchCategory, "apply_now"),
-      ),
-    )
+    .where(and(eq(jobEvents.scanRunId, run.id), eq(jobEvents.eventType, "discovered")))
     .orderBy(jobEvents.jobId);
-  const jobIds = [...new Set(discovered.map(({ jobId }) => jobId))].sort();
+  const jobIds = [
+    ...new Set(
+      discovered
+        .filter(({ matchCategory }) => matchCategory === "apply_now")
+        .map(({ jobId }) => jobId),
+    ),
+  ].sort();
+  const goalJobIds = [
+    ...new Set(
+      discovered.filter(({ matchCategory }) => matchCategory === "goal").map(({ jobId }) => jobId),
+    ),
+  ].sort();
   const outcomes = await countDurableSourceOutcomes(tx, run.id, run.expectedSources);
   const sourcesFailed = Math.max(0, run.expectedSources - outcomes.succeeded);
 
@@ -385,6 +474,7 @@ export async function finalizeStaleBrowserRunInTransaction(
         sourcesSucceeded: outcomes.succeeded,
         sourcesFailed,
         newApplyNowJobIds: jobIds,
+        ...(run.runtime === "vercel" ? { newGoalJobIds: goalJobIds } : {}),
         staleFinalized: true,
       },
     })
@@ -392,31 +482,15 @@ export async function finalizeStaleBrowserRunInTransaction(
     .returning({ id: scanRuns.id });
   if (!completed) return { finalized: false, outboxId: null, jobIds: [] };
 
-  await releaseBrowserRunLeases(tx, run.id, input.now);
+  await releaseRunLeases(tx, run.id, input.now);
 
-  if (jobIds.length === 0) return { finalized: true, outboxId: null, jobIds };
-  const details = immediateOutboxDetails(run.id, jobIds);
-  if (!details) return { finalized: true, outboxId: null, jobIds };
-  const [outbox] = await tx
-    .insert(notificationOutbox)
-    .values({
-      type: "immediate",
-      idempotencyKey: details.idempotencyKey,
-      payload: details.payload,
-      nextAttemptAt: input.now,
-      createdAt: input.now,
-      updatedAt: input.now,
-    })
-    .onConflictDoNothing({ target: notificationOutbox.idempotencyKey })
-    .returning({ id: notificationOutbox.id });
-  if (!outbox) {
-    const [existing] = await tx
-      .select({ id: notificationOutbox.id })
-      .from(notificationOutbox)
-      .where(eq(notificationOutbox.idempotencyKey, details.idempotencyKey))
-      .limit(1);
-    if (!existing) throw new Error(`stale-run outbox could not be reloaded: ${run.id}`);
-    return { finalized: true, outboxId: existing.id, jobIds };
-  }
-  return { finalized: true, outboxId: outbox.id, jobIds };
+  const outboxId = await stageImmediateOutboxInTransaction(tx, run.id, jobIds, input.now);
+  return { finalized: true, outboxId, jobIds };
+}
+
+export async function finalizeStaleBrowserRunInTransaction(
+  tx: JobTransaction,
+  input: { scanRunId: string; now: Date },
+): Promise<{ finalized: boolean; outboxId: string | null; jobIds: string[] }> {
+  return finalizeStaleScanRunInTransactionForRuntime(tx, input, "github_actions");
 }

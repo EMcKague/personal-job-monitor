@@ -368,7 +368,7 @@ Vercel schedules in UTC. For each 6:00 AM, 5:00 PM, and 6:00 PM Denver event, `v
 
 Because Hobby invocation time is imprecise within the hour, “6:00 AM” means the 6:00–6:59 AM local window, and likewise for 5:00 PM and 6:00 PM.
 
-The lightweight scan has a 240-second internal budget: adapter work and retries stop after 210 seconds, leaving a 30-second durable persistence, finalization, and outbox reserve. Its propagated abort signal cancels in-flight requests and response-body reads. Individual network attempts default to 20 seconds, with no more than two total attempts for transient errors. Concurrency defaults to three, and source leases last five minutes.
+The lightweight scan has a 240-second internal budget: adapter work and retries stop after 210 seconds, leaving a 30-second durable persistence, finalization, and outbox reserve. Its propagated abort signal cancels in-flight requests and response-body reads. Each authorized invocation owns an isolated database client; at the hard boundary the client is terminated so blocked PostgreSQL work rolls back and cannot commit after the response or be reused. Normal lightweight terminalization atomically commits the terminal run, owned-lease release, and deterministic immediate outbox. If cancellation rolls back that transaction, a later protected cron reconciles the still-running Vercel run after the four-minute runtime cutoff and any live five-minute lease has expired. Recovery uses only durable outcomes, releases owned leases, and stages the deterministic immediate outbox once. Individual network attempts default to 20 seconds, with no more than two total attempts for transient errors. Concurrency defaults to three, and source leases last five minutes.
 
 ### 14.2 GitHub Actions
 
@@ -412,7 +412,7 @@ Rules:
 - Failed or incomplete scans never deactivate jobs.
 - Lightweight transient failures receive one bounded retry. Browser sources receive one retry within the per-source budget.
 - Resend failures remain in the outbox with bounded exponential retry on later scheduled invocations.
-- Per-source leases expire automatically so a crashed run cannot permanently lock a source. Browser completion and stale finalization also clear leases still owned by the terminal run.
+- Per-source leases expire automatically so a crashed run cannot permanently lock a source. Protected cron recovery applies runtime-specific stale cutoffs (four minutes for Vercel and 20 minutes for browser), never finalizes a run with a live lease, and clears leases still owned by the terminal run. Normal browser completion also clears its owned leases.
 
 ## 16. Security and Responsible Access
 
